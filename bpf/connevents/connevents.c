@@ -11,7 +11,8 @@
 // storage also holds the connection's owner: the task that called connect() or
 // accept(), or that held the socket when the agent started. Listening sockets
 // are reported too: by the startup walk, and when one starts or stops
-// listening.
+// listening. Separately, every IPv4 and IPv6 packet the kernel drops is counted
+// by its drop reason and ends, for user space to drain at each checkpoint.
 
 #include <bpfcore/vmlinux.h>
 #include <bpfcore/bpf_helpers.h>
@@ -58,6 +59,7 @@ const conn_closed_event_t *unused_conn_closed_event __attribute__((unused));
 const conn_client_hello_event_t *unused_conn_client_hello_event __attribute__((unused));
 const conn_listener_t *unused_conn_listener __attribute__((unused));
 const conn_listener_event_t *unused_conn_listener_event __attribute__((unused));
+const conn_drop_key_t *unused_conn_drop_key __attribute__((unused));
 const enum listener_state *unused_listener_state __attribute__((unused));
 const enum conn_event_type *unused_conn_event_type __attribute__((unused));
 const enum conn_role *unused_conn_role __attribute__((unused));
@@ -109,6 +111,18 @@ struct {
     __uint(max_entries, k_max_accepted_owners);
     __uint(pinning, OBI_PIN_INTERNAL);
 } accepted_owners SEC(".maps");
+
+enum { k_max_drop_keys = 1 << 14 };
+
+// The packets dropped since the last checkpoint, which drains the hash.
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, conn_drop_key_t);
+    __type(value, u64);
+    __uint(max_entries, k_max_drop_keys);
+    __uint(pinning, OBI_PIN_INTERNAL);
+} conn_drops SEC(".maps");
 
 static const u8 ipv6_loopback[IP_V6_ADDR_LEN] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
 
@@ -735,5 +749,89 @@ int BPF_KRETPROBE(obi_connevents_kretprobe_inet_csk_accept, struct sock *sk) {
 
     const u64 key = (u64)sk;
     bpf_map_update_elem(&accepted_owners, &key, &owner, BPF_ANY);
+    return 0;
+}
+
+enum {
+    k_ip_version_4 = 4,
+    k_ip_version_6 = 6,
+};
+
+static __always_inline bool read_ipv4_ends(const unsigned char *nh, conn_drop_key_t *key) {
+    struct iphdr iph;
+    if (bpf_probe_read_kernel(&iph, sizeof(iph), nh) != 0 || iph.version != k_ip_version_4) {
+        return false;
+    }
+
+    __builtin_memcpy(key->src, ip4ip6_prefix, sizeof(ip4ip6_prefix));
+    __builtin_memcpy(key->src + sizeof(ip4ip6_prefix), &iph.saddr, sizeof(iph.saddr));
+    __builtin_memcpy(key->dst, ip4ip6_prefix, sizeof(ip4ip6_prefix));
+    __builtin_memcpy(key->dst + sizeof(ip4ip6_prefix), &iph.daddr, sizeof(iph.daddr));
+    key->protocol = iph.protocol;
+    return true;
+}
+
+static __always_inline bool read_ipv6_ends(const unsigned char *nh, conn_drop_key_t *key) {
+    struct ipv6hdr ip6h;
+    if (bpf_probe_read_kernel(&ip6h, sizeof(ip6h), nh) != 0 || ip6h.version != k_ip_version_6) {
+        return false;
+    }
+
+    __builtin_memcpy(key->src, &ip6h.saddr, sizeof(key->src));
+    __builtin_memcpy(key->dst, &ip6h.daddr, sizeof(key->dst));
+    key->protocol = ip6h.nexthdr;
+    return true;
+}
+
+// Reads the IP header of an IPv4 or IPv6 packet. Every other packet, such as
+// AF_UNIX (protocol 0), ARP or a switch protocol, is skipped. The version check
+// skips an skb whose protocol says IP but whose network header isn't set.
+static __always_inline bool read_drop_ends(const struct sk_buff *skb, conn_drop_key_t *key) {
+    const unsigned char *const nh = BPF_CORE_READ(skb, head) + BPF_CORE_READ(skb, network_header);
+
+    switch (bpf_ntohs(BPF_CORE_READ(skb, protocol))) {
+    case ETH_P_IP:
+        return read_ipv4_ends(nh, key);
+    case ETH_P_IPV6:
+        return read_ipv6_ends(nh, key);
+    default:
+        return false;
+    }
+}
+
+// A drop on a hash that is full isn't counted.
+static __always_inline void count_drop(const conn_drop_key_t *key) {
+    u64 *count = bpf_map_lookup_elem(&conn_drops, key);
+    if (!count) {
+        const u64 one = 1;
+        if (bpf_map_update_elem(&conn_drops, key, &one, BPF_NOEXIST) == 0) {
+            return;
+        }
+        // Another CPU added the key first.
+        count = bpf_map_lookup_elem(&conn_drops, key);
+        if (!count) {
+            return;
+        }
+    }
+    __sync_fetch_and_add(count, 1);
+}
+
+// A BTF tracepoint, which needs no tracefs. Its first three arguments are those
+// of trace_kfree_skb(struct sk_buff *skb, void *location, enum skb_drop_reason
+// reason) on every kernel that names a reason; later kernels add rx_sk, which
+// this doesn't read. A packet freed as consumed fires consume_skb instead.
+SEC("tp_btf/kfree_skb")
+int obi_connevents_tp_kfree_skb(const u64 *ctx) {
+    const struct sk_buff *const skb = (const struct sk_buff *)ctx[0];
+    const u32 reason = (u32)ctx[2];
+
+    conn_drop_key_t key;
+    __builtin_memset(&key, 0, sizeof(key));
+    if (!read_drop_ends(skb, &key)) {
+        return 0;
+    }
+    key.reason = reason;
+
+    count_drop(&key);
     return 0;
 }

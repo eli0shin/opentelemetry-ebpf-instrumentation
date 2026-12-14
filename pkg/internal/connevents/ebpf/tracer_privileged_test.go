@@ -7,6 +7,7 @@ package ebpf // import "go.opentelemetry.io/obi/pkg/internal/connevents/ebpf"
 
 import (
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -1115,4 +1116,89 @@ func TestTracerLeavesTheRTTOfASocketWithNoSampleAtZero(t *testing.T) {
 		assert.Zero(t, s.TCP.RTTVariation, "not tcp_init_sock's 1 s placeholder")
 		assert.Zero(t, s.TCP.RTTMin, "not rtt_min's ~0U placeholder")
 	})
+}
+
+// sendToClosedUDPPort sends datagrams from clientIP to a port on serverIP that
+// nothing listens on, from an unconnected socket so no ICMP error stops it.
+func sendToClosedUDPPort(t *testing.T, datagrams int) {
+	t.Helper()
+	l, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(serverIP)})
+	require.NoError(t, err)
+	closed := l.LocalAddr().(*net.UDPAddr)
+	require.NoError(t, l.Close())
+
+	client, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(clientIP)})
+	require.NoError(t, err)
+	defer client.Close()
+	for range datagrams {
+		_, err := client.WriteToUDP([]byte("dropped"), closed)
+		require.NoError(t, err)
+	}
+}
+
+// dropsBetween sums the packets the tracer drained, until it has seen want,
+// dropped from src to dst for reason over transport.
+func dropsBetween(t *testing.T, tr *Tracer, src, dst, reason, transport string, want uint64) {
+	t.Helper()
+	var packets uint64
+	require.Eventually(t, func() bool {
+		drops, err := tr.Drops()
+		require.NoError(t, err)
+		for _, d := range drops {
+			if d.Attrs.SrcAddr.IP().String() == src && d.Attrs.DstAddr.IP().String() == dst &&
+				d.Reason == reason && d.Transport == transport {
+				packets += d.Packets
+			}
+		}
+		return packets >= want
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.Equal(t, want, packets)
+}
+
+func TestTracerCountsDroppedPacketsByReasonAndEnds(t *testing.T) {
+	tr := newTestTracer(t)
+
+	const datagrams = 5
+	testNetNS(t, func() {
+		sendToClosedUDPPort(t, datagrams)
+	})
+
+	dropsBetween(t, tr, clientIP, serverIP, "no_socket", "udp", datagrams)
+
+	drops, err := tr.Drops()
+	require.NoError(t, err)
+	for _, d := range drops {
+		assert.False(t, d.Attrs.SrcAddr.IP().String() == clientIP && d.Attrs.DstAddr.IP().String() == serverIP,
+			"a drained drop is counted again: %+v", d)
+	}
+}
+
+func TestTracerRunsWithoutDropsWhenTheKernelNamesNoReasons(t *testing.T) {
+	t.Cleanup(func() { readDropReasons = kernelDropReasons })
+	readDropReasons = func() (dropReasonNames, error) {
+		return nil, errors.New("injected: no drop reasons")
+	}
+
+	tr := newTestTracer(t)
+	events := newEventsReader(t, tr)
+
+	testNetNS(t, func() {
+		sendToClosedUDPPort(t, 1)
+	})
+	drops, err := tr.Drops()
+	require.NoError(t, err)
+	assert.Empty(t, drops)
+
+	var c *conn
+	testNetNS(t, func() {
+		l := listen(t)
+		t.Cleanup(func() { l.Close() })
+		c = dial(t, l)
+	})
+	c.exchange(t)
+	clientID, serverID := socketIDs(t, tr, c)
+	c.Close()
+
+	closed, _ := readCloses(t, events, clientID, serverID)
+	assert.Equal(t, uint64(clientSends), closed[clientID].BytesAcked, "connections are still reported")
 }

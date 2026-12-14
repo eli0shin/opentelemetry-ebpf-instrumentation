@@ -127,7 +127,12 @@ as logs through the OBI Collector receiver. Each record carries its connection's
 retransmits, retransmission timeouts and receive drops), and a checkpoint also goes out when
 retransmits or drops moved. The `obi.connection.rtt` histogram and `obi.connection.retransmits`
 counter are built from the decorated records, labelled by the connection's ends, and leave through
-the receiver's metrics pipeline when one uses the same receiver. The source also keeps a
+the receiver's metrics pipeline when one uses the same receiver. On kernels whose `kfree_skb`
+tracepoint passes a drop reason, a BTF tracepoint counts every dropped IPv4 and IPv6 packet in a
+hash by reason, IP protocol and the packet's source and destination. A drops source drains it at
+each checkpoint, names each reason from the kernel's `enum skb_drop_reason`, and sends the drops
+through their own Kubernetes and CIDR decorators to the `obi.network.drops` counter, on the same
+metrics pipeline. The source also keeps a
 `connevents.ListenerInventory` of listening TCP sockets: it sends a `listener` record for each one
 the startup walk finds, another each time the ring buffer reports a socket starting or stopping
 listening, and a heartbeat record for each listener every idle heartbeat, so any window that long
@@ -152,4 +157,9 @@ flowchart TD
     CIDRS(CIDRs<br/>redecorator):::optional --> LOGS(OpenTelemetry<br/>logs<br/>export):::optional
     CIDRS --> EventPrinter(Event Printer):::optional
     CIDRS --> METRICS(OpenTelemetry<br/>RTT and retransmit<br/>metrics export):::optional
+    DROPS(eBPF<br/>Drops hash) --> DSRC(Drops source)
+    DSRC --> DK8S(Kubernetes<br/>decorator):::optional
+    KSTORE --> DK8S
+    DK8S --> DCIDRS(CIDRs<br/>redecorator):::optional
+    DCIDRS --> DMETRICS(OpenTelemetry<br/>drops<br/>metrics export):::optional
 ```

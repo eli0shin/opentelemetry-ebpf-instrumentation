@@ -26,6 +26,8 @@ func (t *Tracer) Listeners() []connevents.Listener { return nil }
 
 func (t *Tracer) Checkpoint() ([]connevents.Socket, error) { return nil, nil }
 
+func (t *Tracer) Drops() ([]*connevents.Drop, error) { return nil, nil }
+
 func (t *Tracer) Close() error { return nil }
 
 func ParseEvent(_ []byte) (connevents.Event, error) { return connevents.Event{}, nil }

@@ -133,6 +133,16 @@ typedef struct conn_listener_event {
     conn_listener_t listener;
 } conn_listener_event_t;
 
+// The packets the kernel dropped, counted in the drops hash by reason, IP
+// protocol and the two ends as the packet traveled.
+typedef struct conn_drop_key {
+    u8 src[IP_V6_ADDR_LEN]; // IPv4-mapped for IPv4
+    u8 dst[IP_V6_ADDR_LEN];
+    u32 reason;  // enum skb_drop_reason, as the running kernel numbers it
+    u8 protocol; // the IP protocol, or the IPv6 header's next header
+    u8 _pad[3];
+} conn_drop_key_t;
+
 // The start of a client socket's first send, when it is a TLS ClientHello.
 typedef struct conn_client_hello_event {
     u8 type; // conn_event_client_hello

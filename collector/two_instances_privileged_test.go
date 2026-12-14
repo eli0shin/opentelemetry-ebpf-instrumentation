@@ -223,8 +223,59 @@ func metricNames(all []pmetric.Metrics) map[string]int {
 	return names
 }
 
+// sendToClosedUDPPort sends a datagram to a UDP port on the peer that nothing
+// listens on, which the peer drops as no_socket, until stop closes.
+func sendToClosedUDPPort(t *testing.T, server *net.TCPAddr, stop <-chan struct{}) {
+	t.Helper()
+	conn, err := net.ListenUDP("udp4", nil)
+	require.NoError(t, err)
+	closed := &net.UDPAddr{IP: server.IP, Port: server.Port}
+	go func() {
+		defer conn.Close()
+		ticker := time.NewTicker(pollFor)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				if _, err := conn.WriteToUDP([]byte("dropped"), closed); err != nil {
+					return
+				}
+			}
+		}
+	}()
+}
+
+// hasDrop reports whether all holds an obi.network.drops point for reason and
+// transport.
+func hasDrop(all []pmetric.Metrics, reason, transport string) bool {
+	for _, md := range all {
+		for i := 0; i < md.ResourceMetrics().Len(); i++ {
+			scopes := md.ResourceMetrics().At(i).ScopeMetrics()
+			for j := 0; j < scopes.Len(); j++ {
+				metrics := scopes.At(j).Metrics()
+				for k := 0; k < metrics.Len(); k++ {
+					if metrics.At(k).Name() != "obi.network.drops" {
+						continue
+					}
+					points := metrics.At(k).Sum().DataPoints()
+					for p := 0; p < points.Len(); p++ {
+						labels := points.At(p).Attributes().AsRaw()
+						if labels["drop.reason"] == reason && labels["network.transport"] == transport {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 // A metrics receiver with the connection events' id shares their instance and
-// gets the connections' RTTs, and nothing starts the network flows there.
+// gets the connections' RTTs and the dropped packets, and nothing starts the
+// network flows there.
 func TestConnectionEventsExportTheirMetricsThroughTheSameInstance(t *testing.T) {
 	server := peerServer(t)
 	factory := NewFactory()
@@ -249,11 +300,14 @@ func TestConnectionEventsExportTheirMetricsThroughTheSameInstance(t *testing.T) 
 	stop := make(chan struct{})
 	t.Cleanup(func() { close(stop) })
 	sendTraffic(t, server, stop)
+	sendToClosedUDPPort(t, server, stop)
 
 	require.Eventually(t, func() bool { return hasLogTo(events.AllLogs(), peerVethIP) }, waitFor, pollFor,
 		"the connection events instance reports the connection")
 	require.Eventually(t, func() bool { return metricNames(metrics.AllMetrics())["obi.connection.rtt"] > 0 }, waitFor, pollFor,
 		"the connection events instance exports the connections' RTTs")
+	require.Eventually(t, func() bool { return hasDrop(metrics.AllMetrics(), "no_socket", "udp") }, waitFor, pollFor,
+		"the connection events instance exports the dropped packets")
 	require.NotContains(t, metricNames(metrics.AllMetrics()), "obi.network.flow.bytes",
 		"the connection events instance runs no network flows")
 }
