@@ -124,8 +124,9 @@ connection and failed connect attempt from the ring buffer. The same ring buffer
 client socket's first send when it is a TLS ClientHello, whose server name the tracker adds to that
 connection's records. It sends opened, checkpoint, closed, summary and failed records, which leave
 as logs through the OBI Collector receiver. The source also keeps a `connevents.ListenerInventory`
-of listening TCP sockets: it sends a `listener` record for each one the startup walk finds, and
-another each time the ring buffer reports a socket starting or stopping listening. Before the
+of listening TCP sockets: it sends a `listener` record for each one the startup walk finds,
+another each time the ring buffer reports a socket starting or stopping listening, and a heartbeat
+record for each listener every idle heartbeat, so any window that long holds the whole inventory. Before the
 tracker or the inventory sees a socket, the source names the pod, systemd unit or LXC container
 that owns it, from the cgroup of the process that opened, accepted or listened on it, so summaries
 fold by owner. It finds the cgroup by its ID, the inode number of its

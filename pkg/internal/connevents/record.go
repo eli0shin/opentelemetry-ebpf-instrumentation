@@ -58,10 +58,13 @@ type Record struct {
 
 	// Individual connections: opened, checkpoint and closed records. Listeners
 	// use ID, NetNS and Preexisting too.
-	ID          uint64
-	RoleSource  RoleSource
-	NetNS       uint32
-	OpenedAt    time.Time
+	ID         uint64
+	RoleSource RoleSource
+	NetNS      uint32
+	OpenedAt   time.Time
+	// Preexisting is set on a connection's opened record when it was open when
+	// the agent started, and on every record of a listener the startup walk
+	// found, so its heartbeats and stop say so too.
 	Preexisting bool
 	Duration    time.Duration
 	CloseReason CloseReason
@@ -81,6 +84,8 @@ type Record struct {
 
 	// Listeners.
 	ListenerState ListenerState
+	// Heartbeat marks a listener reported again because it is still listening.
+	Heartbeat bool
 }
 
 // RecordAttrs gives the pipeline's decorators access to a record's ends.

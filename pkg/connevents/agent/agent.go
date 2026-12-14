@@ -64,7 +64,7 @@ func (a *ConnectionEvents) Run(ctx context.Context) error {
 	graph, err := a.buildPipeline(ctx, &source{
 		interval:   cfg.CheckpointInterval,
 		tracker:    connevents.NewTracker(startedAt, cfg.CheckpointInterval, cfg.IdleHeartbeat),
-		inventory:  connevents.NewListenerInventory(startedAt),
+		inventory:  connevents.NewListenerInventory(startedAt, cfg.CheckpointInterval, cfg.IdleHeartbeat),
 		nameOwner:  owners.Name,
 		listeners:  tracer.Listeners(),
 		checkpoint: tracer.Checkpoint,

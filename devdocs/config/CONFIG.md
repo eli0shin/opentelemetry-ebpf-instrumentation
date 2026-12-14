@@ -149,13 +149,13 @@ Route53MetadataConfig maps A/AAAA records to fully qualified names. Aliases, CNA
 
 ## `connection_events`
 
-ConnectionEventsConfig enables TCP connection events: an opened record, a checkpoint record every interval while bytes move or every heartbeat while idle, and a closed record for each connection alive at a checkpoint, plus a summary per interval of the connections that opened and closed in between, and a failure record per interval of the connect attempts that never established. It also sends a listener record for each listening TCP socket at startup, and whenever a socket starts or stops listening. The records are sent as logs through the OBI Collector receiver's logs pipeline, and decorated from the same network.cidrs and Kubernetes metadata as the network flows.
+ConnectionEventsConfig enables TCP connection events: an opened record, a checkpoint record every interval while bytes move or every heartbeat while idle, and a closed record for each connection alive at a checkpoint, plus a summary per interval of the connections that opened and closed in between, and a failure record per interval of the connect attempts that never established. It also sends a listener record for each listening TCP socket at startup, every idle heartbeat, and whenever a socket starts or stops listening. The records are sent as logs through the OBI Collector receiver's logs pipeline, and decorated from the same network.cidrs and Kubernetes metadata as the network flows.
 
 | YAML Path | Type | Env Var | Default | Values | Deprecated | Description |
 |---|---|---|---|---|---|---|
 | `connection_events.checkpoint_interval` | `duration` | `OTEL_EBPF_CONNECTION_EVENTS_CHECKPOINT_INTERVAL` | `1m` | `30s`, `5m`, `1ms`, etc |  | Sets how often each open connection's bytes are read, and how often summaries and failures are sent. |
 | `connection_events.enable` | `boolean` | `OTEL_EBPF_CONNECTION_EVENTS_ENABLE` | `false` |  |  |  |
-| `connection_events.idle_heartbeat` | `duration` | `OTEL_EBPF_CONNECTION_EVENTS_IDLE_HEARTBEAT` | `5m` | `30s`, `5m`, `1ms`, etc |  | Sets how often an idle connection is reported anyway, so it appears in every window that long. |
+| `connection_events.idle_heartbeat` | `duration` | `OTEL_EBPF_CONNECTION_EVENTS_IDLE_HEARTBEAT` | `5m` | `30s`, `5m`, `1ms`, etc |  | Sets how often an idle connection is reported anyway, and how often every listener is reported again, so they appear in every window that long. |
 | `connection_events.print_events` | `boolean` | `OTEL_EBPF_CONNECTION_EVENTS_PRINT_EVENTS` | `false` |  |  | Writes each record to the standard output. |
 
 ## `discovery`

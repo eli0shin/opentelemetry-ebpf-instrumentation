@@ -13,8 +13,9 @@ import (
 
 // source is the pipeline's first node. It reports the listeners the startup
 // walk found, runs a checkpoint at startup and at every multiple of the
-// interval in wall-clock time, and takes each closed socket, ClientHello and
-// listener change as it arrives. All go through the one Tracker and the one
+// interval in wall-clock time, which also reports the listeners again every
+// heartbeat, and takes each closed socket, ClientHello and listener change as
+// it arrives. All go through the one Tracker and the one
 // ListenerInventory in this goroutine, each socket and listener with its owner
 // named first, so the Tracker can fold connections by pod or unit.
 type source struct {
@@ -80,6 +81,10 @@ func (s *source) startupListeners(ctx context.Context) {
 }
 
 func (s *source) tick(ctx context.Context, now time.Time) {
+	if records := s.inventory.Tick(now, s.nameOwner); len(records) > 0 {
+		s.out.SendCtx(ctx, records)
+	}
+
 	sockets, err := s.checkpoint()
 	if err != nil {
 		alog().Warn("can't read the open connections; skipping this checkpoint", "error", err)

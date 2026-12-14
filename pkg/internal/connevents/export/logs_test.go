@@ -260,6 +260,7 @@ func TestListenerRecord(t *testing.T) {
 		"listener.id":             "42",
 		"listener.state":          "listening",
 		"listener.preexisting":    true,
+		"listener.heartbeat":      false,
 		"network.transport":       "tcp",
 		"network.type":            "ipv4",
 		"network.namespace":       int64(4026531840),
@@ -291,6 +292,7 @@ func TestStoppedWildcardListenerRecord(t *testing.T) {
 	m := lr.Attributes().AsRaw()
 	assert.Equal(t, "stopped", m["listener.state"])
 	assert.Equal(t, false, m["listener.preexisting"])
+	assert.Equal(t, false, m["listener.heartbeat"])
 	assert.Equal(t, "::", m["server.address"])
 	assert.Equal(t, "ipv6", m["network.type"])
 	assert.Equal(t, "ssh.service", m["systemd.unit"])
@@ -318,4 +320,18 @@ func TestWildcardListenerHasNoServerCIDR(t *testing.T) {
 			assert.NotContains(t, m, "server.cidr")
 		})
 	}
+}
+
+func TestListenerHeartbeatRecord(t *testing.T) {
+	lr := onlyRecord(t, Logs([]*connevents.Record{{
+		Event:         connevents.EventListener,
+		Time:          at,
+		Attrs:         pipe.CommonAttrs{DstAddr: pipe.IPAddr(net.ParseIP("10.0.0.2").To16()), DstPort: 8080},
+		ListenerState: connevents.ListenerListening,
+		Heartbeat:     true,
+	}}))
+
+	m := lr.Attributes().AsRaw()
+	assert.Equal(t, "listening", m["listener.state"])
+	assert.Equal(t, true, m["listener.heartbeat"])
 }
