@@ -210,7 +210,15 @@ func (m *FlowFetcher) ReadRingBuf() (ringbuf.Record, error) {
 	return m.ringbufReader.Read()
 }
 
+// LookupAndDeleteMap returns no flows once the fetcher closes. It holds
+// objectsMu through the read so that Close can't close the map under it.
 func (m *FlowFetcher) LookupAndDeleteMap() map[NetFlowId]*NetFlowMetrics {
+	m.objectsMu.Lock()
+	defer m.objectsMu.Unlock()
+	if m.objects == nil {
+		return nil
+	}
+
 	flows, err := m.flowMapReader.lookupAndDeleteMap()
 	if err != nil {
 		m.log.Error("failed to read flows from eBPF map", "error", err)

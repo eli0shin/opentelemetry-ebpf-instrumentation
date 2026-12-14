@@ -25,7 +25,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"sync"
 	"time"
 
 	"go.opentelemetry.io/obi/pkg/export/imetrics"
@@ -44,10 +43,11 @@ func mtlog() *slog.Logger {
 type MapTracer struct {
 	mapFetcher      mapFetcher
 	evictionTimeout time.Duration
-	// manages the access to the eviction routines, avoiding two evictions happening at the same time
-	evictionCond *sync.Cond
-	imetrics     imetrics.Reporter
-	log          *slog.Logger
+	// holds at most one pending eviction request, so the requests that arrive
+	// during an eviction trigger a single one after it
+	evictionRequests chan struct{}
+	imetrics         imetrics.Reporter
+	log              *slog.Logger
 }
 
 type mapFetcher interface {
@@ -57,34 +57,41 @@ type mapFetcher interface {
 
 func NewMapTracer(ctxInfo *global.ContextInfo, fetcher mapFetcher, evictionTimeout time.Duration) *MapTracer {
 	return &MapTracer{
-		imetrics:        ctxInfo.Metrics,
-		mapFetcher:      fetcher,
-		evictionTimeout: evictionTimeout,
-		evictionCond:    sync.NewCond(&sync.Mutex{}),
-		log:             mtlog(),
+		imetrics:         ctxInfo.Metrics,
+		mapFetcher:       fetcher,
+		evictionTimeout:  evictionTimeout,
+		evictionRequests: make(chan struct{}, 1),
+		log:              mtlog(),
 	}
 }
 
-// Flush forces reading (and removing) all the flows from the source eBPF map
+// Flush requests reading (and removing) all the flows from the source eBPF map
 // and sending the entries to the next stage in the pipeline
 func (m *MapTracer) Flush() {
-	m.evictionCond.Broadcast()
+	select {
+	case m.evictionRequests <- struct{}{}:
+	default:
+	}
 }
 
+// TraceLoop evicts the flows itself, so that no eviction sends to out after
+// it marks out closeable.
 func (m *MapTracer) TraceLoop(out *msg.Queue[[]*ebpf.Record]) swarm.RunFunc {
 	return func(ctx context.Context) {
 		defer out.MarkCloseable()
 		evictionTicker := time.NewTicker(m.evictionTimeout)
-		go m.evictionSynchronization(ctx, out)
+		defer evictionTicker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
-				evictionTicker.Stop()
 				m.log.Debug("exiting trace loop due to context cancellation")
 				return
+			case <-m.evictionRequests:
+				m.log.Debug("flow eviction requested")
+				m.evictFlows(ctx, out)
 			case <-evictionTicker.C:
 				m.log.Debug("triggering flow eviction on timer")
-				m.Flush()
+				m.evictFlows(ctx, out)
 
 				count, err := m.mapFetcher.LookupPacketStats()
 				switch {
@@ -97,28 +104,6 @@ func (m *MapTracer) TraceLoop(out *msg.Queue[[]*ebpf.Record]) swarm.RunFunc {
 				}
 			}
 		}
-	}
-}
-
-// evictionSynchronization loop just waits for the evictionCond to happen
-// and triggers the actual eviction. It makes sure that only one eviction
-// is being triggered at the same time
-func (m *MapTracer) evictionSynchronization(ctx context.Context, out *msg.Queue[[]*ebpf.Record]) {
-	// flow eviction loop. It just keeps waiting for eviction until someone triggers the
-	// evictionCond.Broadcast signal
-	for {
-		// make sure we only evict once at a time, even if there are multiple eviction signals
-		m.evictionCond.L.Lock()
-		m.evictionCond.Wait()
-		select {
-		case <-ctx.Done():
-			m.log.Debug("context canceled. Stopping goroutine before evicting flows")
-			return
-		default:
-			m.log.Debug("evictionSynchronization signal received")
-			m.evictFlows(ctx, out)
-		}
-		m.evictionCond.L.Unlock()
 	}
 }
 

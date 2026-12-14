@@ -61,6 +61,8 @@ func TestFilter(t *testing.T) {
 
 	ringBuf := make(chan []*ebpf.Record, 10)
 	// override eBPF flow fetchers
+	origMapTracer, origRingBufTracer := newMapTracer, newRingBufTracer
+	t.Cleanup(func() { newMapTracer, newRingBufTracer = origMapTracer, origRingBufTracer })
 	newMapTracer = func(_ *Flows, _ *msg.Queue[[]*ebpf.Record]) swarm.RunFunc {
 		return func(_ context.Context) {}
 	}
