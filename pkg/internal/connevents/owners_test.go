@@ -5,8 +5,8 @@ package connevents
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
-	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -23,10 +23,6 @@ func TestNamesFromCgroupPath(t *testing.T) {
 	}{{
 		name: "pod container",
 		path: "/kubepods/burstable/pod4a163a05-439d-484b-8e53-2968bc15824f/" + testContainerID,
-		want: OwnerNames{ContainerID: testContainerID},
-	}, {
-		name: "pod container seen from another container's cgroup namespace",
-		path: "/../../../burstable/pod4a163a05-439d-484b-8e53-2968bc15824f/" + testContainerID,
 		want: OwnerNames{ContainerID: testContainerID},
 	}, {
 		name: "systemd unit",
@@ -67,55 +63,120 @@ func TestNamesFromCgroupPath(t *testing.T) {
 	}
 }
 
-// fakeProc writes a /proc/<pid>/cgroup file for each pid.
-func fakeProc(t *testing.T, cgroups map[uint32]string) string {
+const testPodCgroup = "kubepods/besteffort/pod4a163a05-439d-484b-8e53-2968bc15824f/" + testContainerID
+
+// fakeCgroups creates a directory for each cgroup path under a new hierarchy
+// root, and returns the root.
+func fakeCgroups(t *testing.T, paths ...string) string {
 	t.Helper()
 	root := t.TempDir()
-	for pid, content := range cgroups {
-		dir := filepath.Join(root, strconv.FormatUint(uint64(pid), 10))
-		require.NoError(t, os.Mkdir(dir, 0o755))
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "cgroup"), []byte(content), 0o644))
+	for _, p := range paths {
+		require.NoError(t, os.MkdirAll(filepath.Join(root, p), 0o755))
 	}
 	return root
 }
 
-func TestOwnerNamerReadsTheCgroupV2Line(t *testing.T) {
-	root := fakeProc(t, map[uint32]string{
-		10: "12:memory:/whatever\n0::/system.slice/ssh.service\n",
-	})
+// cgroupID returns the ID of a fake cgroup: its directory's inode number.
+func cgroupID(t *testing.T, root, path string) uint64 {
+	t.Helper()
+	id, err := inode(filepath.Join(root, path))
+	require.NoError(t, err)
+	return id
+}
+
+// exitedPID runs a process to completion and returns its pid.
+func exitedPID(t *testing.T) uint32 {
+	t.Helper()
+	cmd := exec.Command("true")
+	require.NoError(t, cmd.Run())
+	return uint32(cmd.Process.Pid)
+}
+
+func TestOwnerNamerNamesACgroupByItsID(t *testing.T) {
+	root := fakeCgroups(t, "system.slice/ssh.service", "system.slice/cron.service")
 	n, err := newOwnerNamer(root)
 	require.NoError(t, err)
 
-	assert.Equal(t, OwnerNames{Unit: "ssh.service"}, n.name(Owner{PID: 10, Comm: "sshd", CgroupID: 3}))
+	assert.Equal(t, OwnerNames{Unit: "ssh.service"},
+		n.name(Owner{PID: 10, Comm: "sshd", CgroupID: cgroupID(t, root, "system.slice/ssh.service")}))
+	assert.Equal(t, OwnerNames{Unit: "cron.service"},
+		n.name(Owner{PID: 11, Comm: "cron", CgroupID: cgroupID(t, root, "system.slice/cron.service")}))
 }
 
-func TestOwnerNamerNamesAnExitedProcessByItsCgroup(t *testing.T) {
-	root := fakeProc(t, map[uint32]string{10: "0::/system.slice/cron.service\n"})
+func TestOwnerNamerNamesAProcessThatExitedBeforeItWasNamed(t *testing.T) {
+	root := fakeCgroups(t, testPodCgroup)
 	n, err := newOwnerNamer(root)
 	require.NoError(t, err)
-	require.Equal(t, OwnerNames{Unit: "cron.service"}, n.name(Owner{PID: 10, CgroupID: 3}))
 
-	assert.Equal(t, OwnerNames{Unit: "cron.service"}, n.name(Owner{PID: 11, CgroupID: 3}),
-		"process 11 has exited, and shared process 10's cgroup")
-	assert.Equal(t, OwnerNames{}, n.name(Owner{PID: 12, CgroupID: 4}),
-		"process 12 has exited, in a cgroup no record named")
+	assert.Equal(t, OwnerNames{ContainerID: testContainerID},
+		n.name(Owner{PID: exitedPID(t), Comm: "curl", CgroupID: cgroupID(t, root, testPodCgroup)}))
 }
 
-func TestOwnerNamerNamesThePodOfAContainer(t *testing.T) {
-	root := fakeProc(t, map[uint32]string{
-		10: "0::/kubepods/besteffort/pod4a163a05-439d-484b-8e53-2968bc15824f/" + testContainerID + "\n",
-	})
+func TestOwnerNamerNamesTheAgentsOwnPod(t *testing.T) {
+	// In its own cgroup namespace, the agent's /proc/self/cgroup reads 0::/,
+	// but the host's hierarchy names its cgroup.
+	root := fakeCgroups(t, testPodCgroup)
 	n, err := newOwnerNamer(root)
 	require.NoError(t, err)
 	n.pod = func(containerID string) (string, string) {
 		if containerID == testContainerID {
-			return "web-abc", "default"
+			return "o2-flows-abc", "openobserve"
 		}
 		return "", ""
 	}
 
+	assert.Equal(t, OwnerNames{ContainerID: testContainerID, PodName: "o2-flows-abc", PodNamespace: "openobserve"},
+		n.name(Owner{PID: uint32(os.Getpid()), Comm: "otelcol-obi", CgroupID: cgroupID(t, root, testPodCgroup)}))
+}
+
+func TestOwnerNamerNamesACgroupCreatedSinceTheHierarchyWasRead(t *testing.T) {
+	root := fakeCgroups(t, "system.slice/ssh.service")
+	n, err := newOwnerNamer(root)
+	require.NoError(t, err)
+	require.Equal(t, OwnerNames{Unit: "ssh.service"},
+		n.name(Owner{PID: 10, CgroupID: cgroupID(t, root, "system.slice/ssh.service")}))
+
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "lxc/101/ns/system.slice/nginx.service"), 0o755))
+	assert.Equal(t, OwnerNames{Unit: "lxc/101"},
+		n.name(Owner{PID: 11, CgroupID: cgroupID(t, root, "lxc/101/ns/system.slice/nginx.service")}))
+}
+
+func TestOwnerNamerKeepsTheNamesOfARemovedCgroup(t *testing.T) {
+	root := fakeCgroups(t, testPodCgroup)
+	n, err := newOwnerNamer(root)
+	require.NoError(t, err)
+	id := cgroupID(t, root, testPodCgroup)
+	require.Equal(t, OwnerNames{ContainerID: testContainerID}, n.name(Owner{PID: 10, CgroupID: id}))
+
+	require.NoError(t, os.RemoveAll(filepath.Join(root, "kubepods")))
+	assert.Equal(t, OwnerNames{ContainerID: testContainerID}, n.name(Owner{PID: 10, CgroupID: id}))
+}
+
+func TestOwnerNamerSkipsACgroupNotInTheHierarchy(t *testing.T) {
+	root := fakeCgroups(t, "system.slice/ssh.service")
+	n, err := newOwnerNamer(root)
+	require.NoError(t, err)
+
+	assert.Equal(t, OwnerNames{}, n.name(Owner{PID: 10, CgroupID: cgroupID(t, t.TempDir(), ".")}))
+}
+
+func TestOwnerNamerNamesThePodOfAContainer(t *testing.T) {
+	root := fakeCgroups(t, testPodCgroup)
+	n, err := newOwnerNamer(root)
+	require.NoError(t, err)
+	podKnown := false
+	n.pod = func(containerID string) (string, string) {
+		if podKnown && containerID == testContainerID {
+			return "web-abc", "default"
+		}
+		return "", ""
+	}
+	id := cgroupID(t, root, testPodCgroup)
+	require.Equal(t, OwnerNames{ContainerID: testContainerID}, n.name(Owner{PID: 10, CgroupID: id}))
+
+	podKnown = true
 	assert.Equal(t, OwnerNames{ContainerID: testContainerID, PodName: "web-abc", PodNamespace: "default"},
-		n.name(Owner{PID: 10, CgroupID: 3}))
+		n.name(Owner{PID: 10, CgroupID: id}), "the informer learned of the pod after its cgroup was named")
 }
 
 func TestOwnerNamerSkipsAnUnknownOwner(t *testing.T) {

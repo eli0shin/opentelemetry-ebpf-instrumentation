@@ -125,7 +125,9 @@ client socket's first send when it is a TLS ClientHello, whose server name the t
 connection's records. It sends opened, checkpoint, closed, summary and failed records, which leave
 as logs through the OBI Collector receiver. Before the tracker sees a socket, the source names the
 pod, systemd unit or LXC container that owns it, from the cgroup of the process that opened or
-accepted it, so summaries fold by owner.
+accepted it, so summaries fold by owner. It finds the cgroup by its ID, the inode number of its
+directory in the host's cgroup v2 hierarchy at `/sys/fs/cgroup`, which a container must mount
+read-only.
 
 ```mermaid
 flowchart TD
