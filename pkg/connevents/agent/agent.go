@@ -41,6 +41,11 @@ func (a *ConnectionEvents) Run(ctx context.Context) error {
 	log := alog()
 	log.Info("starting connection events")
 
+	owners, err := connevents.NewOwnerNamer(ctx, a.ctxInfo.K8sInformer)
+	if err != nil {
+		return fmt.Errorf("starting the connection owner namer: %w", err)
+	}
+
 	startedAt := time.Now()
 	tracer, err := ebpf.NewTracer(&a.cfg.EBPF)
 	if err != nil {
@@ -59,6 +64,7 @@ func (a *ConnectionEvents) Run(ctx context.Context) error {
 	graph, err := a.buildPipeline(ctx, &source{
 		interval:   cfg.CheckpointInterval,
 		tracker:    connevents.NewTracker(startedAt, cfg.CheckpointInterval, cfg.IdleHeartbeat),
+		nameOwner:  owners.Name,
 		checkpoint: tracer.Checkpoint,
 		events:     events,
 	})

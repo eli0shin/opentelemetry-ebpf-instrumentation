@@ -51,7 +51,8 @@ enum conn_event_type : u8 {
 // start of a ClientHello.
 enum { k_client_hello_capture_len = 512 };
 
-// The process holding the socket. Only the startup walk records it.
+// The process that opened or accepted the socket, or that held it when the
+// agent started. pid 0 means no owner is known.
 typedef struct conn_owner {
     u64 cgroup_id;
     u32 pid;
@@ -64,15 +65,15 @@ typedef struct conn_state {
     // bpf_ktime_get_ns() at the handshake; 0 for a connection open at startup
     u64 opened_ns;
     conn_owner_t owner;
-    u8 role;        // enum conn_role
+    u8 role;        // enum conn_role; 0 while a connect() is in progress
     u8 role_source; // enum conn_role_source
     u8 _pad[6];
 } conn_state_t;
 
 // One connection, as the storage iterator writes it at each checkpoint and as
 // the close handler sends it when the socket closes. A connect attempt that
-// never established is sent with only its ends, netns, role and
-// failure_reason.
+// never established is sent with only its ends, netns, role, failure_reason
+// and owner.
 typedef struct conn_record {
     u64 id; // the socket cookie
     u64 opened_ns;
@@ -86,6 +87,7 @@ typedef struct conn_record {
     u8 close_reason;   // enum conn_close_reason, 0 at a checkpoint
     u8 failure_reason; // enum conn_failure_reason, 0 unless the connect attempt failed
     u8 _pad[4];
+    conn_owner_t owner;
 } conn_record_t;
 
 // A connection that closed, or a connect attempt that failed, as the

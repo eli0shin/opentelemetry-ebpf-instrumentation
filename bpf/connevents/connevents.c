@@ -7,7 +7,9 @@
 // reports, filled at the handshake or by a startup walk over the sockets that
 // were already open, read at each checkpoint by an iterator over the storage,
 // and reported once more when the socket closes. A client socket's first send
-// is reported too when it is a TLS ClientHello, for its server name.
+// is reported too when it is a TLS ClientHello, for its server name. The
+// storage also holds the connection's owner: the task that called connect() or
+// accept(), or that held the socket when the agent started.
 
 #include <bpfcore/vmlinux.h>
 #include <bpfcore/bpf_helpers.h>
@@ -89,6 +91,19 @@ SCRATCH_MEM_SIZED(first_send, k_iovec_max_len * 2)
 
 // The ClientHello handshake message type, RFC 8446 section 4.
 enum { k_tls_handshake_client_hello = 0x01 };
+
+enum { k_max_accepted_owners = 1 << 13 };
+
+// The task that accepted each socket, keyed by its struct sock *. A kprobe
+// can't write socket storage, so the accept probe leaves the owner here for the
+// next checkpoint, or the close if that comes first, to move into the storage.
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, u64);
+    __type(value, conn_owner_t);
+    __uint(max_entries, k_max_accepted_owners);
+    __uint(pinning, OBI_PIN_INTERNAL);
+} accepted_owners SEC(".maps");
 
 static const u8 ipv6_loopback[IP_V6_ADDR_LEN] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
 
@@ -184,6 +199,7 @@ fill_record(conn_record_t *rec, struct sock *sk, const conn_state_t *st, const i
     rec->netns = sock_netns(sk);
     rec->role = st->role;
     rec->role_source = st->role_source;
+    rec->owner = st->owner;
     read_payload_bytes(rec, sk, state);
 }
 
@@ -219,6 +235,46 @@ static __always_inline u8 failure_reason(const struct sock *sk) {
     }
 }
 
+// The process's name is its leader's: a thread's own comm can be renamed, such
+// as tokio's tokio-rt-worker.
+static __always_inline void set_owner(conn_owner_t *owner, struct task_struct *task) {
+    owner->pid = BPF_CORE_READ(task, tgid);
+    owner->cgroup_id = BPF_CORE_READ(task, cgroups, dfl_cgrp, kn, id);
+    BPF_CORE_READ_STR_INTO(&owner->comm, task, group_leader, comm);
+}
+
+// Moves the owner the accept probe recorded for sk, if any, into its storage.
+// st may be NULL, for a socket the agent doesn't track.
+static __always_inline void take_accepted_owner(struct sock *sk, conn_state_t *st) {
+    const u64 key = (u64)sk;
+    const conn_owner_t *const owner = bpf_map_lookup_elem(&accepted_owners, &key);
+    if (!owner) {
+        return;
+    }
+
+    if (st && st->owner.pid == 0) {
+        st->owner = *owner;
+    }
+    bpf_map_delete_elem(&accepted_owners, &key);
+}
+
+// CLOSE→SYN_SENT runs inside connect(), so the current task is the client's
+// owner. The storage it creates has no role until the handshake completes.
+static __always_inline void track_connect(struct sock *sk) {
+    connection_info_t conn = {};
+    if (!read_conn(sk, &conn) || conn_is_local(&conn)) {
+        return;
+    }
+
+    conn_state_t *const st =
+        bpf_sk_storage_get(&conn_states, sk, NULL, BPF_SK_STORAGE_GET_F_CREATE);
+    if (!st) {
+        return;
+    }
+
+    set_owner(&st->owner, (struct task_struct *)bpf_get_current_task());
+}
+
 static __always_inline void track_handshake(struct sock *sk, const u8 role) {
     connection_info_t conn = {};
     if (!read_conn(sk, &conn) || conn_is_local(&conn)) {
@@ -243,7 +299,8 @@ static __always_inline void track_handshake(struct sock *sk, const u8 role) {
 }
 
 static __always_inline void report_close(struct sock *sk, const int oldstate) {
-    const conn_state_t *const st = bpf_sk_storage_get(&conn_states, sk, NULL, 0);
+    conn_state_t *const st = bpf_sk_storage_get(&conn_states, sk, NULL, 0);
+    take_accepted_owner(sk, st);
     if (!st) {
         return;
     }
@@ -276,18 +333,26 @@ static __always_inline void report_failure(struct sock *sk, const u8 role) {
         return;
     }
 
+    // Only a client's attempt has storage, which holds its owner.
+    const conn_state_t *const st = bpf_sk_storage_get(&conn_states, sk, NULL, 0);
+
     conn_closed_event_t *const ev = bpf_ringbuf_reserve(&conn_events, sizeof(*ev), 0);
-    if (!ev) {
-        return;
+    if (ev) {
+        __builtin_memset(ev, 0, sizeof(*ev));
+        ev->type = conn_event_closed;
+        ev->rec.conn = conn;
+        ev->rec.netns = sock_netns(sk);
+        ev->rec.role = role;
+        ev->rec.failure_reason = failure_reason(sk);
+        if (st) {
+            ev->rec.owner = st->owner;
+        }
+        bpf_ringbuf_submit(ev, 0);
     }
 
-    __builtin_memset(ev, 0, sizeof(*ev));
-    ev->type = conn_event_closed;
-    ev->rec.conn = conn;
-    ev->rec.netns = sock_netns(sk);
-    ev->rec.role = role;
-    ev->rec.failure_reason = failure_reason(sk);
-    bpf_ringbuf_submit(ev, 0);
+    if (st) {
+        bpf_sk_storage_delete(&conn_states, sk);
+    }
 }
 
 // A BTF tracepoint, which needs no tracefs, so it attaches where tracefs isn't
@@ -303,7 +368,9 @@ int obi_connevents_tp_inet_sock_set_state(const u64 *ctx) {
         return 0;
     }
 
-    if (newstate == TCP_ESTABLISHED && oldstate == TCP_SYN_SENT) {
+    if (newstate == TCP_SYN_SENT && oldstate == TCP_CLOSE) {
+        track_connect(sk);
+    } else if (newstate == TCP_ESTABLISHED && oldstate == TCP_SYN_SENT) {
         track_handshake(sk, conn_role_client);
     } else if (newstate == TCP_ESTABLISHED && oldstate == TCP_SYN_RECV) {
         track_handshake(sk, conn_role_server);
@@ -377,12 +444,6 @@ int BPF_KPROBE(obi_connevents_kprobe_tcp_sendmsg,
 // The startup walk. Both iterators run a listener pass over every socket
 // first, then an established pass that gives each established connection
 // without storage its storage and its role from the listener rule.
-
-static __always_inline void set_owner(conn_owner_t *owner, struct task_struct *task) {
-    owner->pid = BPF_CORE_READ(task, tgid);
-    owner->cgroup_id = BPF_CORE_READ(task, cgroups, dfl_cgrp, kn, id);
-    BPF_CORE_READ_STR_INTO(&owner->comm, task, comm);
-}
 
 static __always_inline void walk_established(struct sock *sk, struct task_struct *task) {
     if (BPF_CORE_READ(sk, __sk_common.skc_state) != TCP_ESTABLISHED) {
@@ -474,14 +535,45 @@ int obi_connevents_iter_tcp_established(struct bpf_iter__tcp *ctx) {
 SEC("iter/bpf_sk_storage_map")
 int obi_connevents_iter_checkpoint(struct bpf_iter__bpf_sk_storage_map *ctx) {
     struct sock *const sk = ctx->sk;
-    const conn_state_t *const st = ctx->value;
-    if (!sk || !st) {
+    conn_state_t *const st = ctx->value;
+    if (!sk || !st || st->role == 0) {
         return 0;
     }
+
+    take_accepted_owner(sk, st);
 
     conn_record_t rec = {};
     fill_record(&rec, sk, st, BPF_CORE_READ(sk, __sk_common.skc_state));
     bpf_seq_write(ctx->meta->seq, &rec, sizeof(rec));
 
+    return 0;
+}
+
+// The accepting task owns the socket inet_csk_accept returns. The kernel
+// function also sees accepts made inside the kernel, such as by nfsd.
+SEC("kretprobe/inet_csk_accept")
+int BPF_KRETPROBE(obi_connevents_kretprobe_inet_csk_accept, struct sock *sk) {
+    (void)ctx;
+
+    if (!sk || !sock_is_tcp(sk)) {
+        return 0;
+    }
+
+    // A socket reset while it waited to be accepted has already closed, and
+    // nothing would take its owner.
+    if (BPF_CORE_READ(sk, __sk_common.skc_state) == TCP_CLOSE) {
+        return 0;
+    }
+
+    connection_info_t conn = {};
+    if (!read_conn(sk, &conn) || conn_is_local(&conn)) {
+        return 0;
+    }
+
+    conn_owner_t owner = {};
+    set_owner(&owner, (struct task_struct *)bpf_get_current_task());
+
+    const u64 key = (u64)sk;
+    bpf_map_update_elem(&accepted_owners, &key, &owner, BPF_ANY);
     return 0;
 }

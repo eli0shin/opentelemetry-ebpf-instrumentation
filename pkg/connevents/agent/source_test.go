@@ -45,7 +45,9 @@ func closed(s connevents.Socket) connevents.Event {
 	return connevents.Event{Closed: &s}
 }
 
-func startSource(t *testing.T, checkpoint func() ([]connevents.Socket, error)) (chan<- connevents.Event, <-chan []*connevents.Record) {
+func noNames(*connevents.Socket) {}
+
+func startSource(t *testing.T, checkpoint func() ([]connevents.Socket, error), nameOwner func(*connevents.Socket)) (chan<- connevents.Event, <-chan []*connevents.Record) {
 	t.Helper()
 	events := make(chan connevents.Event)
 	out := msg.NewQueue[[]*connevents.Record](msg.ChannelBufferLen(10))
@@ -55,6 +57,7 @@ func startSource(t *testing.T, checkpoint func() ([]connevents.Socket, error)) (
 	src := &source{
 		interval:   testInterval,
 		tracker:    connevents.NewTracker(time.Now(), testInterval, 5*testInterval),
+		nameOwner:  nameOwner,
 		checkpoint: checkpoint,
 		events:     events,
 		out:        out,
@@ -73,7 +76,7 @@ func startSource(t *testing.T, checkpoint func() ([]connevents.Socket, error)) (
 
 func TestSourceOpensConnectionsAtStartupAndClosesThem(t *testing.T) {
 	alive := []connevents.Socket{testSocket(1)}
-	events, records := startSource(t, func() ([]connevents.Socket, error) { return alive, nil })
+	events, records := startSource(t, func() ([]connevents.Socket, error) { return alive, nil }, noNames)
 
 	opened := testutil.ReadChannel(t, records, testTimeout)
 	require.Len(t, opened, 1)
@@ -93,7 +96,7 @@ func TestSourceOpensConnectionsAtStartupAndClosesThem(t *testing.T) {
 }
 
 func TestSourceSendsFoldedConnectionsAtTheNextCheckpoint(t *testing.T) {
-	events, records := startSource(t, func() ([]connevents.Socket, error) { return nil, nil })
+	events, records := startSource(t, func() ([]connevents.Socket, error) { return nil, nil }, noNames)
 
 	events <- closed(testSocket(1))
 	events <- closed(testSocket(2))
@@ -111,11 +114,27 @@ func TestSourceKeepsCheckpointingAfterAFailedCheckpoint(t *testing.T) {
 			return nil, errors.New("iterator failed")
 		}
 		return []connevents.Socket{testSocket(1)}, nil
-	})
+	}, noNames)
 
 	opened := testutil.ReadChannel(t, records, testTimeout)
 	require.Len(t, opened, 1)
 	assert.Equal(t, connevents.EventOpened, opened[0].Event)
+}
+
+func TestSourceNamesOwnersBeforeFoldingThem(t *testing.T) {
+	inUnit := func(s *connevents.Socket) { s.OwnerNames.Unit = "app.service" }
+	closes, records := startSource(t, func() ([]connevents.Socket, error) { return nil, nil }, inUnit)
+
+	for id, pid := range []uint32{100, 101} {
+		s := testSocket(uint64(id))
+		s.Owner = connevents.Owner{PID: pid, Comm: "app"}
+		closes <- closed(s)
+	}
+
+	summary := testutil.ReadChannel(t, records, testTimeout)
+	require.Len(t, summary, 1, "the unit's two processes fold into one summary")
+	assert.Equal(t, uint64(2), summary[0].Count)
+	assert.Equal(t, "app.service", summary[0].OwnerNames.Unit)
 }
 
 func TestUntilNextTickAlignsToTheInterval(t *testing.T) {

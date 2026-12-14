@@ -55,11 +55,12 @@ type tracked struct {
 	lastSeenTick uint64
 }
 
-// groupKey is what summaries and failures fold connections by: their ends
-// without the client's ephemeral port, which is what folds repeats, and for
-// summaries the TLS server name.
+// groupKey is what summaries and failures fold connections by: their owner and
+// ends, without the client's ephemeral port, which is what folds repeats, and
+// for summaries the TLS server name.
 type groupKey struct {
 	role       Role
+	owner      ownerKey
 	client     pipe.IPAddr
 	server     pipe.IPAddr
 	serverPort uint16
@@ -71,15 +72,49 @@ type failureKey struct {
 	reason FailureReason
 }
 
+// ownerKey is who a group belongs to: the pod, else the systemd unit or LXC
+// container, else the container when its pod isn't known, else the process.
+// The unit comes before the container so that Docker inside an LXC container
+// folds as the LXC container.
+type ownerKey struct {
+	podNamespace string
+	podName      string
+	containerID  string
+	unit         string
+	pid          uint32
+	comm         string
+}
+
+func ownerOf(s *Socket) ownerKey {
+	n := &s.OwnerNames
+	switch {
+	case n.PodName != "":
+		return ownerKey{podNamespace: n.PodNamespace, podName: n.PodName}
+	case n.Unit != "":
+		return ownerKey{unit: n.Unit}
+	case n.ContainerID != "":
+		return ownerKey{containerID: n.ContainerID}
+	default:
+		return ownerKey{pid: s.Owner.PID, comm: s.Owner.Comm}
+	}
+}
+
 func groupOf(s *Socket) groupKey {
 	client, server, _, serverPort := s.clientServer()
-	return groupKey{role: s.Role, client: client, server: server, serverPort: serverPort}
+	return groupKey{role: s.Role, owner: ownerOf(s), client: client, server: server, serverPort: serverPort}
 }
 
 func (k groupKey) record(event EventName) *Record {
 	return &Record{
-		Event:      event,
-		Role:       k.role,
+		Event: event,
+		Role:  k.role,
+		Owner: Owner{PID: k.owner.pid, Comm: k.owner.comm},
+		OwnerNames: OwnerNames{
+			ContainerID:  k.owner.containerID,
+			PodName:      k.owner.podName,
+			PodNamespace: k.owner.podNamespace,
+			Unit:         k.owner.unit,
+		},
 		ServerName: k.serverName,
 		Attrs:      pipe.CommonAttrs{SrcAddr: k.client, DstAddr: k.server, DstPort: k.serverPort},
 	}
@@ -207,6 +242,8 @@ func (t *Tracker) individual(event EventName, now time.Time, s *Socket, last *tr
 		Attrs:      socketAttrs(s),
 		Role:       s.Role,
 		ServerName: t.serverNames[s.ID].name,
+		Owner:      s.Owner,
+		OwnerNames: s.OwnerNames,
 		ID:         s.ID,
 		RoleSource: s.RoleSource,
 		NetNS:      s.NetNS,

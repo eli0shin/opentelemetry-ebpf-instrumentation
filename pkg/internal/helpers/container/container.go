@@ -77,7 +77,7 @@ func InfoForPID(pid app.PID) (Info, error) {
 	}
 
 	for cgroupEntry := range bytes.SplitSeq(cgroupBytes, []byte{'\n'}) {
-		if cgroupID, ok := findCgroup(string(cgroupEntry)); ok {
+		if cgroupID, ok := IDFromCgroupEntry(string(cgroupEntry)); ok {
 			return Info{PIDNamespace: ns, ContainerID: cgroupID}, nil
 		}
 	}
@@ -89,8 +89,9 @@ func InfoForPID(pid app.PID) (Info, error) {
 	return Info{}, ErrContainerNotFound
 }
 
-// look for a cgroup ID on all the possible formats
-func findCgroup(cgroupEntry string) (string, bool) {
+// IDFromCgroupEntry returns the container ID in one line of a
+// /proc/<pid>/cgroup file, trying all the known formats.
+func IDFromCgroupEntry(cgroupEntry string) (string, bool) {
 	for _, re := range cgroupFormats {
 		submatches := re.FindStringSubmatch(cgroupEntry)
 		if len(submatches) < 2 {

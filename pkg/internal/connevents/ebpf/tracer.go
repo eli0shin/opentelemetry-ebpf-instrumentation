@@ -19,6 +19,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
+	"golang.org/x/sys/unix"
 
 	"go.opentelemetry.io/obi/pkg/config"
 	"go.opentelemetry.io/obi/pkg/ebpf/timing"
@@ -47,12 +48,13 @@ type Tracer struct {
 	objects    BpfObjects
 	tracepoint link.Link
 	sendmsg    io.Closer
+	accept     io.Closer
 	checkpoint *link.Iter
 }
 
-// NewTracer loads the BPF object, attaches the tracepoint, then walks the
-// sockets already open. The tracepoint attaches first, so no connection can
-// open between the walk and the tracepoint unseen.
+// NewTracer loads the BPF object, attaches the tracepoint and the accept probe,
+// then walks the sockets already open. The probes attach first, so no
+// connection can open, or be accepted, between the walk and the probes unseen.
 func NewTracer(cfg *config.EBPFTracer) (*Tracer, error) {
 	log := tlog()
 	if err := rlimit.RemoveMemlock(); err != nil {
@@ -90,6 +92,15 @@ func (t *Tracer) attach() error {
 	t.sendmsg, err = kprobe.Attach("tcp_sendmsg", t.objects.ObiConneventsKprobeTcpSendmsg, false)
 	if err != nil {
 		return fmt.Errorf("attaching the tcp_sendmsg kprobe: %w", err)
+	}
+
+	// The kernel's default maxactive, max(10, 2 * possible CPUs), on purpose:
+	// a larger one needs tracefs, which some hosts don't mount. A thread blocked
+	// in accept() holds an instance, so a burst beyond it leaves those accepted
+	// sockets without an owner.
+	t.accept, err = kprobe.Attach("inet_csk_accept", t.objects.ObiConneventsKretprobeInetCskAccept, true)
+	if err != nil {
+		return fmt.Errorf("attaching the inet_csk_accept return probe: %w", err)
 	}
 
 	// Listener passes before established passes: the established passes take
@@ -171,6 +182,9 @@ func (t *Tracer) Close() error {
 	if t.checkpoint != nil {
 		errs = append(errs, t.checkpoint.Close())
 	}
+	if t.accept != nil {
+		errs = append(errs, t.accept.Close())
+	}
 	if t.sendmsg != nil {
 		errs = append(errs, t.sendmsg.Close())
 	}
@@ -214,14 +228,19 @@ func ParseEvent(raw []byte) (connevents.Event, error) {
 // and the close handler sends it.
 func parseRecord(rec *BpfConnRecordT) connevents.Socket {
 	s := connevents.Socket{
-		ID:            rec.Id,
-		Role:          role(rec.Role),
-		RoleSource:    roleSource(rec.RoleSource),
-		LocalAddr:     pipe.IPAddr(rec.Conn.S_addr),
-		RemoteAddr:    pipe.IPAddr(rec.Conn.D_addr),
-		LocalPort:     rec.Conn.S_port,
-		RemotePort:    rec.Conn.D_port,
-		NetNS:         rec.Netns,
+		ID:         rec.Id,
+		Role:       role(rec.Role),
+		RoleSource: roleSource(rec.RoleSource),
+		LocalAddr:  pipe.IPAddr(rec.Conn.S_addr),
+		RemoteAddr: pipe.IPAddr(rec.Conn.D_addr),
+		LocalPort:  rec.Conn.S_port,
+		RemotePort: rec.Conn.D_port,
+		NetNS:      rec.Netns,
+		Owner: connevents.Owner{
+			PID:      rec.Owner.Pid,
+			Comm:     unix.ByteSliceToString(rec.Owner.Comm[:]),
+			CgroupID: rec.Owner.CgroupId,
+		},
 		BytesAcked:    rec.BytesAcked,
 		BytesReceived: rec.BytesReceived,
 		CloseReason:   closeReason(rec.CloseReason),

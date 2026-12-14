@@ -104,6 +104,16 @@ func (r FailureReason) String() string {
 	}
 }
 
+// Owner is the process that opened or accepted a socket, or that held it when
+// the agent started. Its zero value means no owner is known.
+type Owner struct {
+	PID uint32
+	// Comm is the kernel's name for the process, at most 15 bytes.
+	Comm string
+	// CgroupID is the id of the process's cgroup v2 cgroup.
+	CgroupID uint64
+}
+
 // Socket is one TCP connection as its socket on this host reports it, either
 // at a checkpoint or when it closes. A connect attempt that never established
 // is reported when it closes, with only its ends, role and FailureReason.
@@ -118,6 +128,11 @@ type Socket struct {
 	LocalPort  uint16
 	RemotePort uint16
 	NetNS      uint32
+
+	Owner Owner
+	// OwnerNames names the owner's cgroup. The source sets it before the
+	// Tracker sees the socket.
+	OwnerNames OwnerNames
 
 	// OpenedAt is the handshake's time; zero for a connection open when the
 	// agent started.

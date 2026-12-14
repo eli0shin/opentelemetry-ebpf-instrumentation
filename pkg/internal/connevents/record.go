@@ -45,6 +45,12 @@ type Record struct {
 	// is the reporting socket and its first send was a ClientHello.
 	ServerName string
 
+	// Owner is the process that owns the reporting socket, and OwnerNames
+	// names its cgroup. A summary or failure owned by a pod or a unit can fold
+	// several processes, so it has no Owner.
+	Owner      Owner
+	OwnerNames OwnerNames
+
 	FromClient Bytes
 	FromServer Bytes
 

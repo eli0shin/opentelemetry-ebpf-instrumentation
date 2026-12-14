@@ -245,6 +245,137 @@ func TestSummaryGroupsTheTwoRolesApart(t *testing.T) {
 	}
 }
 
+// ownedSocket is a client's closed socket, opened by pid in a cgroup named
+// names.
+func ownedSocket(id uint64, pid uint32, comm string, names OwnerNames) *Socket {
+	s := clientSocket(id, 10, 20)
+	s.LocalPort += uint16(id)
+	s.Owner = Owner{PID: pid, Comm: comm, CgroupID: 7}
+	s.OwnerNames = names
+	return closedAt(s, start.Add(20*time.Second), CloseReasonNormal)
+}
+
+func TestSummaryFoldsTheProcessesOfAPodIntoOneRow(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	pod := OwnerNames{ContainerID: "c1", PodName: "web-abc", PodNamespace: "default"}
+	tr.Close(ownedSocket(1, 100, "nginx", pod))
+	tr.Close(ownedSocket(2, 101, "nginx", pod))
+	sidecar := pod
+	sidecar.ContainerID = "c2"
+	tr.Close(ownedSocket(3, 200, "envoy", sidecar))
+
+	records := tr.Tick(tickAt(1), nil)
+
+	require.Len(t, records, 1, "every container of the pod folds into one row")
+	r := records[0]
+	assert.Equal(t, uint64(3), r.Count)
+	assert.Equal(t, OwnerNames{PodName: "web-abc", PodNamespace: "default"}, r.OwnerNames)
+	assert.Equal(t, Owner{}, r.Owner, "a row folding several processes names none")
+}
+
+func TestSummaryFoldsTheProcessesOfAUnitIntoOneRow(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	unit := OwnerNames{Unit: "postgresql.service"}
+	tr.Close(ownedSocket(1, 100, "postgres", unit))
+	tr.Close(ownedSocket(2, 101, "postgres", unit))
+
+	records := tr.Tick(tickAt(1), nil)
+
+	require.Len(t, records, 1)
+	assert.Equal(t, uint64(2), records[0].Count)
+	assert.Equal(t, unit, records[0].OwnerNames)
+	assert.Equal(t, Owner{}, records[0].Owner)
+}
+
+func TestSummaryFoldsAContainerWithoutAKnownPodByItsContainer(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	tr.Close(ownedSocket(1, 100, "app", OwnerNames{ContainerID: "c1"}))
+	tr.Close(ownedSocket(2, 101, "app", OwnerNames{ContainerID: "c1"}))
+	tr.Close(ownedSocket(3, 200, "app", OwnerNames{ContainerID: "c2"}))
+
+	records := tr.Tick(tickAt(1), nil)
+
+	counts := map[string]uint64{}
+	for _, r := range records {
+		counts[r.OwnerNames.ContainerID] = r.Count
+		assert.Equal(t, Owner{}, r.Owner)
+	}
+	assert.Equal(t, map[string]uint64{"c1": 2, "c2": 1}, counts)
+}
+
+func TestSummaryFoldsDockerInsideAnLXCContainerAsTheLXCContainer(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	tr.Close(ownedSocket(1, 100, "immich", OwnerNames{ContainerID: "c1", Unit: "lxc/147"}))
+	tr.Close(ownedSocket(2, 200, "postgres", OwnerNames{ContainerID: "c2", Unit: "lxc/147"}))
+
+	records := tr.Tick(tickAt(1), nil)
+
+	require.Len(t, records, 1, "the LXC container's Docker containers fold into one row")
+	assert.Equal(t, uint64(2), records[0].Count)
+	assert.Equal(t, OwnerNames{Unit: "lxc/147"}, records[0].OwnerNames)
+	assert.Equal(t, Owner{}, records[0].Owner)
+}
+
+func TestSummaryFoldsAnUnnamedOwnerByItsProcess(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	tr.Close(ownedSocket(1, 100, "curl", OwnerNames{}))
+	tr.Close(ownedSocket(2, 100, "curl", OwnerNames{}))
+	tr.Close(ownedSocket(3, 200, "wget", OwnerNames{}))
+
+	records := tr.Tick(tickAt(1), nil)
+
+	counts := map[Owner]uint64{}
+	for _, r := range records {
+		counts[r.Owner] = r.Count
+	}
+	assert.Equal(t, map[Owner]uint64{
+		{PID: 100, Comm: "curl"}: 2,
+		{PID: 200, Comm: "wget"}: 1,
+	}, counts)
+}
+
+func TestFailedAttemptsFoldByOwner(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	for i, names := range []OwnerNames{{Unit: "a.service"}, {Unit: "a.service"}, {Unit: "b.service"}} {
+		f := failedAttempt(40000+uint16(i), 443, FailureReasonRefused)
+		f.Owner = Owner{PID: 100 + uint32(i), Comm: "app"}
+		f.OwnerNames = names
+		tr.Close(f)
+	}
+
+	records := tr.Tick(tickAt(1), nil)
+
+	counts := map[string]uint64{}
+	for _, r := range records {
+		assert.Equal(t, EventFailed, r.Event)
+		assert.Equal(t, Owner{}, r.Owner)
+		counts[r.OwnerNames.Unit] = r.Count
+	}
+	assert.Equal(t, map[string]uint64{"a.service": 2, "b.service": 1}, counts)
+}
+
+func TestIndividualRecordsCarryTheirOwner(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	s := serverSocket(1, 100, 200)
+	opened := tr.Tick(tickAt(1), []Socket{s})
+	require.Len(t, opened, 1)
+	assert.Equal(t, Owner{}, opened[0].Owner, "the accepting task isn't known yet")
+
+	// The accepting task reaches the socket's storage after the first checkpoint.
+	s.Owner = Owner{PID: 42, Comm: "nginx", CgroupID: 9}
+	s.OwnerNames = OwnerNames{Unit: "nginx.service"}
+	s.BytesAcked = 300
+	checkpoint := tr.Tick(tickAt(2), []Socket{s})
+	require.Len(t, checkpoint, 1)
+	assert.Equal(t, s.Owner, checkpoint[0].Owner, "a connection's own records keep its process")
+	assert.Equal(t, s.OwnerNames, checkpoint[0].OwnerNames)
+
+	closed := tr.Close(closedAt(s, tickAt(3), CloseReasonNormal))
+	require.NotNil(t, closed)
+	assert.Equal(t, s.Owner, closed.Owner)
+	assert.Equal(t, s.OwnerNames, closed.OwnerNames)
+}
+
 func TestConnectionMissingFromTwoCheckpointsIsForgotten(t *testing.T) {
 	tr := NewTracker(start, interval, heartbeat)
 	tr.Tick(tickAt(1), []Socket{clientSocket(1, 100, 200)})

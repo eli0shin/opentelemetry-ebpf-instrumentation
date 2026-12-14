@@ -14,10 +14,12 @@ import (
 // source is the pipeline's first node. It runs a checkpoint at startup and at
 // every multiple of the interval in wall-clock time, and takes each closed
 // socket and each ClientHello as it arrives. All go through the one Tracker in
-// this goroutine.
+// this goroutine, each socket with its owner named first, so the Tracker can
+// fold connections by pod or unit.
 type source struct {
 	interval   time.Duration
 	tracker    *connevents.Tracker
+	nameOwner  func(*connevents.Socket)
 	checkpoint func() ([]connevents.Socket, error)
 	events     <-chan connevents.Event
 	out        *msg.Queue[[]*connevents.Record]
@@ -51,6 +53,7 @@ func (s *source) handle(ctx context.Context, ev *connevents.Event) {
 	case ev.ClientHello != nil:
 		s.tracker.ClientHello(ev.ClientHello)
 	case ev.Closed != nil:
+		s.nameOwner(ev.Closed)
 		if r := s.tracker.Close(ev.Closed); r != nil {
 			s.out.SendCtx(ctx, []*connevents.Record{r})
 		}
@@ -62,6 +65,9 @@ func (s *source) tick(ctx context.Context, now time.Time) {
 	if err != nil {
 		alog().Warn("can't read the open connections; skipping this checkpoint", "error", err)
 		return
+	}
+	for i := range sockets {
+		s.nameOwner(&sockets[i])
 	}
 	if records := s.tracker.Tick(now, sockets); len(records) > 0 {
 		s.out.SendCtx(ctx, records)
