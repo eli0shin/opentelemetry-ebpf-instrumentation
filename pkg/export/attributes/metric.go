@@ -684,6 +684,18 @@ var (
 		OTEL:    "obi.stat.tcp.successful.connections",
 		Type:    InstrumentCounter,
 	})
+	ConnectionRTT = metric(Name{
+		Section: "obi.connection.rtt",
+		OTEL:    "obi.connection.rtt",
+		Unit:    "s",
+		Type:    InstrumentHistogram,
+	})
+	ConnectionRetransmits = metric(Name{
+		Section: "obi.connection.retransmits",
+		OTEL:    "obi.connection.retransmits",
+		Unit:    "{segment}",
+		Type:    InstrumentCounter,
+	})
 )
 
 // normalizeMetric will facilitate the user-input in the attributes.enable section.

@@ -22,6 +22,7 @@ import (
 	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/receiver"
 	"go.opentelemetry.io/collector/receiver/receivertest"
 )
@@ -194,4 +195,65 @@ func TestNetworkFlowsAndConnectionEventsRunAsTwoInstances(t *testing.T) {
 
 	require.Eventually(t, func() bool { return flows.DataPointCount() > 0 }, waitFor, pollFor,
 		"the network flows instance keeps exporting after the connection events stop")
+}
+
+// metricNames returns the names of the metrics in all, and the data points
+// of each.
+func metricNames(all []pmetric.Metrics) map[string]int {
+	names := map[string]int{}
+	for _, md := range all {
+		for i := 0; i < md.ResourceMetrics().Len(); i++ {
+			scopes := md.ResourceMetrics().At(i).ScopeMetrics()
+			for j := 0; j < scopes.Len(); j++ {
+				metrics := scopes.At(j).Metrics()
+				for k := 0; k < metrics.Len(); k++ {
+					m := metrics.At(k)
+					switch m.Type() {
+					case pmetric.MetricTypeHistogram:
+						names[m.Name()] += m.Histogram().DataPoints().Len()
+					case pmetric.MetricTypeSum:
+						names[m.Name()] += m.Sum().DataPoints().Len()
+					default:
+						names[m.Name()]++
+					}
+				}
+			}
+		}
+	}
+	return names
+}
+
+// A metrics receiver with the connection events' id shares their instance and
+// gets the connections' RTTs, and nothing starts the network flows there.
+func TestConnectionEventsExportTheirMetricsThroughTheSameInstance(t *testing.T) {
+	server := peerServer(t)
+	factory := NewFactory()
+	// The collector creates each of a receiver's signals from the same config.
+	cfg := receiverCfgFrom(t, map[string]any{
+		"connection_events":   map[string]any{"enable": true, "checkpoint_interval": "1s", "idle_heartbeat": "1s"},
+		"otel_metrics_export": map[string]any{"interval": "1s"},
+	})
+
+	events := &consumertest.LogsSink{}
+	eventsReceiver, err := factory.CreateLogs(t.Context(), settings("connections"), cfg, events)
+	require.NoError(t, err)
+	metrics := &consumertest.MetricsSink{}
+	metricsReceiver, err := factory.CreateMetrics(t.Context(), settings("connections"), cfg, metrics)
+	require.NoError(t, err)
+
+	require.NoError(t, eventsReceiver.Start(t.Context(), componenttest.NewNopHost()))
+	t.Cleanup(func() { require.NoError(t, eventsReceiver.Shutdown(context.Background())) })
+	require.NoError(t, metricsReceiver.Start(t.Context(), componenttest.NewNopHost()))
+	t.Cleanup(func() { require.NoError(t, metricsReceiver.Shutdown(context.Background())) })
+
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	sendTraffic(t, server, stop)
+
+	require.Eventually(t, func() bool { return hasLogTo(events.AllLogs(), peerVethIP) }, waitFor, pollFor,
+		"the connection events instance reports the connection")
+	require.Eventually(t, func() bool { return metricNames(metrics.AllMetrics())["obi.connection.rtt"] > 0 }, waitFor, pollFor,
+		"the connection events instance exports the connections' RTTs")
+	require.NotContains(t, metricNames(metrics.AllMetrics()), "obi.network.flow.bytes",
+		"the connection events instance runs no network flows")
 }

@@ -53,46 +53,66 @@ func TestOpenedRecord(t *testing.T) {
 	}
 
 	lr := onlyRecord(t, Logs([]*connevents.Record{{
-		Event:       connevents.EventOpened,
-		Time:        at,
-		Attrs:       attrs,
-		Role:        connevents.RoleClient,
-		RoleSource:  connevents.RoleSourceHandshake,
-		ID:          42,
-		NetNS:       4026531840,
-		OpenedAt:    at.Add(-30 * time.Second),
-		FromClient:  connevents.Bytes{Delta: 100, Total: 100},
-		FromServer:  connevents.Bytes{Delta: 200, Total: 200},
+		Event:      connevents.EventOpened,
+		Time:       at,
+		Attrs:      attrs,
+		Role:       connevents.RoleClient,
+		RoleSource: connevents.RoleSourceHandshake,
+		ID:         42,
+		NetNS:      4026531840,
+		OpenedAt:   at.Add(-30 * time.Second),
+		FromClient: connevents.Counter{Delta: 100, Total: 100},
+		FromServer: connevents.Counter{Delta: 200, Total: 200},
+		TCP: connevents.TCPHealth{
+			RTT:                2 * time.Millisecond,
+			RTTVariation:       500 * time.Microsecond,
+			RTTMin:             time.Millisecond,
+			Retransmits:        connevents.Counter{Delta: 1, Total: 3},
+			RetransmittedBytes: connevents.Counter{Delta: 100, Total: 300},
+			RTOs:               connevents.Counter{Delta: 0, Total: 1},
+			Drops:              connevents.Counter{Delta: 2, Total: 2},
+		},
 		Preexisting: false,
 	}}))
 
 	assert.Equal(t, at, lr.Timestamp().AsTime())
 	assert.Equal(t, "connection.opened", lr.EventName())
 	assert.Equal(t, map[string]any{
-		"event.name":              "connection.opened",
-		"connection.role":         "client",
-		"connection.role.source":  "handshake",
-		"connection.id":           "42",
-		"connection.opened_at":    "2026-12-14T10:00:30Z",
-		"connection.preexisting":  false,
-		"network.transport":       "tcp",
-		"network.type":            "ipv4",
-		"network.namespace":       int64(4026531840),
-		"client.address":          "10.0.0.1",
-		"client.port":             int64(40000),
-		"server.address":          "10.0.0.2",
-		"server.port":             int64(443),
-		"client.cidr":             "lan",
-		"server.cidr":             "pods",
-		"k8s.cluster.name":        "homelab",
-		"k8s.server.namespace":    "default",
-		"k8s.server.owner.name":   "web",
-		"k8s.server.owner.type":   "Deployment",
-		"k8s.server.node.name":    "worker-1",
-		"bytes.from_client.delta": int64(100),
-		"bytes.from_client.total": int64(100),
-		"bytes.from_server.delta": int64(200),
-		"bytes.from_server.total": int64(200),
+		"event.name":                    "connection.opened",
+		"connection.role":               "client",
+		"connection.role.source":        "handshake",
+		"connection.id":                 "42",
+		"connection.opened_at":          "2026-12-14T10:00:30Z",
+		"connection.preexisting":        false,
+		"network.transport":             "tcp",
+		"network.type":                  "ipv4",
+		"network.namespace":             int64(4026531840),
+		"client.address":                "10.0.0.1",
+		"client.port":                   int64(40000),
+		"server.address":                "10.0.0.2",
+		"server.port":                   int64(443),
+		"client.cidr":                   "lan",
+		"server.cidr":                   "pods",
+		"k8s.cluster.name":              "homelab",
+		"k8s.server.namespace":          "default",
+		"k8s.server.owner.name":         "web",
+		"k8s.server.owner.type":         "Deployment",
+		"k8s.server.node.name":          "worker-1",
+		"bytes.from_client.delta":       int64(100),
+		"bytes.from_client.total":       int64(100),
+		"bytes.from_server.delta":       int64(200),
+		"bytes.from_server.total":       int64(200),
+		"tcp.rtt":                       0.002,
+		"tcp.rtt.variation":             0.0005,
+		"tcp.rtt.min":                   0.001,
+		"tcp.retransmits.delta":         int64(1),
+		"tcp.retransmits.total":         int64(3),
+		"tcp.retransmitted_bytes.delta": int64(100),
+		"tcp.retransmitted_bytes.total": int64(300),
+		"tcp.rto.delta":                 int64(0),
+		"tcp.rto.total":                 int64(1),
+		"tcp.drops.delta":               int64(2),
+		"tcp.drops.total":               int64(2),
 	}, lr.Attributes().AsRaw())
 }
 
@@ -125,43 +145,59 @@ func TestSummaryRecordHasNoClientPortNorID(t *testing.T) {
 		Time:        at,
 		Attrs:       ends("10.0.0.1", "10.0.0.2", 0, 443),
 		Role:        connevents.RoleClient,
-		FromClient:  connevents.Bytes{Delta: 40, Total: 40},
-		FromServer:  connevents.Bytes{Delta: 60, Total: 60},
+		FromClient:  connevents.Counter{Delta: 40, Total: 40},
+		FromServer:  connevents.Counter{Delta: 60, Total: 60},
 		Count:       2,
 		DurationMin: 2 * time.Second,
 		DurationMax: 5 * time.Second,
 		DurationSum: 7 * time.Second,
 		ResetCount:  1,
+		TCP: connevents.TCPHealth{
+			Retransmits:        connevents.Counter{Delta: 3},
+			RetransmittedBytes: connevents.Counter{Delta: 300},
+			RTOs:               connevents.Counter{Delta: 1},
+			Drops:              connevents.Counter{Delta: 4},
+		},
+		RTTs: []time.Duration{3 * time.Millisecond, time.Millisecond},
 	}}))
 
 	assert.Equal(t, map[string]any{
-		"event.name":              "connection.summary",
-		"connection.role":         "client",
-		"network.transport":       "tcp",
-		"network.type":            "ipv4",
-		"client.address":          "10.0.0.1",
-		"server.address":          "10.0.0.2",
-		"server.port":             int64(443),
-		"connection.count":        int64(2),
-		"connection.duration.min": 2.0,
-		"connection.duration.max": 5.0,
-		"connection.duration.sum": 7.0,
-		"connection.reset.count":  int64(1),
-		"bytes.from_client.delta": int64(40),
-		"bytes.from_client.total": int64(40),
-		"bytes.from_server.delta": int64(60),
-		"bytes.from_server.total": int64(60),
+		"event.name":                    "connection.summary",
+		"connection.role":               "client",
+		"network.transport":             "tcp",
+		"network.type":                  "ipv4",
+		"client.address":                "10.0.0.1",
+		"server.address":                "10.0.0.2",
+		"server.port":                   int64(443),
+		"connection.count":              int64(2),
+		"connection.duration.min":       2.0,
+		"connection.duration.max":       5.0,
+		"connection.duration.sum":       7.0,
+		"connection.reset.count":        int64(1),
+		"bytes.from_client.delta":       int64(40),
+		"bytes.from_client.total":       int64(40),
+		"bytes.from_server.delta":       int64(60),
+		"bytes.from_server.total":       int64(60),
+		"tcp.retransmits.delta":         int64(3),
+		"tcp.retransmitted_bytes.delta": int64(300),
+		"tcp.rto.delta":                 int64(1),
+		"tcp.drops.delta":               int64(4),
+		"tcp.rtt.min":                   0.001,
+		"tcp.rtt.max":                   0.003,
+		"tcp.rtt.sum":                   0.004,
+		"tcp.rtt.count":                 int64(2),
 	}, lr.Attributes().AsRaw())
 }
 
 func TestFailedRecordHasACountAndReasonButNoBytes(t *testing.T) {
 	lr := onlyRecord(t, Logs([]*connevents.Record{{
-		Event:         connevents.EventFailed,
-		Time:          at,
-		Attrs:         ends("10.0.0.1", "10.0.0.2", 0, 5432),
-		Role:          connevents.RoleClient,
-		Count:         3,
-		FailureReason: connevents.FailureReasonRefused,
+		Event:          connevents.EventFailed,
+		Time:           at,
+		Attrs:          ends("10.0.0.1", "10.0.0.2", 0, 5432),
+		Role:           connevents.RoleClient,
+		Count:          3,
+		FailureReason:  connevents.FailureReasonRefused,
+		SYNRetransmits: 4,
 	}}))
 
 	assert.Equal(t, "connection.failed", lr.EventName())
@@ -175,6 +211,7 @@ func TestFailedRecordHasACountAndReasonButNoBytes(t *testing.T) {
 		"server.port":               int64(5432),
 		"connection.count":          int64(3),
 		"connection.failure.reason": "refused",
+		"tcp.syn_retransmits.sum":   int64(4),
 	}, lr.Attributes().AsRaw())
 }
 
@@ -334,4 +371,44 @@ func TestListenerHeartbeatRecord(t *testing.T) {
 	m := lr.Attributes().AsRaw()
 	assert.Equal(t, "listening", m["listener.state"])
 	assert.Equal(t, true, m["listener.heartbeat"])
+}
+
+// summaryOf folds a short connection per RTT, all in one group, and returns
+// the summary's attributes.
+func summaryOf(t *testing.T, rtts ...time.Duration) map[string]any {
+	t.Helper()
+	tr := connevents.NewTracker(at, time.Minute, 5*time.Minute)
+	for id, rtt := range rtts {
+		tr.Close(&connevents.Socket{
+			ID:          uint64(id + 1),
+			Role:        connevents.RoleClient,
+			RoleSource:  connevents.RoleSourceHandshake,
+			LocalAddr:   pipe.IPAddr(net.ParseIP("10.0.0.1").To16()),
+			RemoteAddr:  pipe.IPAddr(net.ParseIP("10.0.0.2").To16()),
+			LocalPort:   uint16(40000 + id),
+			RemotePort:  443,
+			OpenedAt:    at,
+			ClosedAt:    at.Add(time.Second),
+			CloseReason: connevents.CloseReasonNormal,
+			TCP:         connevents.TCPStats{RTT: rtt},
+		})
+	}
+
+	return onlyRecord(t, Logs(tr.Tick(at.Add(time.Minute), nil))).Attributes().AsRaw()
+}
+
+func TestSummaryRTTsComeFromTheFoldedConnectionsWithASample(t *testing.T) {
+	m := summaryOf(t, 0, 4*time.Millisecond, 2*time.Millisecond)
+
+	assert.Equal(t, int64(3), m["connection.count"])
+	assert.Equal(t, int64(2), m["tcp.rtt.count"], "the connections with an RTT sample")
+	assert.InDelta(t, 0.002, m["tcp.rtt.min"], 1e-9, "not the 0 of the connection with no sample")
+	assert.InDelta(t, 0.004, m["tcp.rtt.max"], 1e-9)
+	assert.InDelta(t, 0.006, m["tcp.rtt.sum"], 1e-9)
+
+	unsampled := summaryOf(t, 0, 0)
+	assert.Equal(t, int64(2), unsampled["connection.count"])
+	for _, name := range []string{"tcp.rtt.count", "tcp.rtt.min", "tcp.rtt.max", "tcp.rtt.sum"} {
+		assert.NotContains(t, unsampled, name, "no connection had an RTT sample")
+	}
 }

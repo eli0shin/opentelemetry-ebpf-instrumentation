@@ -148,6 +148,26 @@ type Socket struct {
 	// peer acknowledged, and bytes it received.
 	BytesAcked    uint64
 	BytesReceived uint64
+
+	// TCP is the socket's TCP health. A connect attempt that never established
+	// has only its Retransmits, which count its handshake's retries.
+	TCP TCPStats
+}
+
+// TCPStats is a socket's TCP health, as the kernel exports it in tcp_info.
+type TCPStats struct {
+	// RTT is the smoothed round-trip time, RTTVariation its mean deviation,
+	// and RTTMin the lowest RTT seen recently.
+	RTT          time.Duration
+	RTTVariation time.Duration
+	RTTMin       time.Duration
+
+	// Counters since the socket opened: segments and bytes the socket sent
+	// again, retransmission timeouts, and segments it dropped on receive.
+	Retransmits        uint64
+	RetransmittedBytes uint64
+	RTOs               uint64
+	Drops              uint64
 }
 
 // ClientHello is the start of a client socket's first send, which was a TLS

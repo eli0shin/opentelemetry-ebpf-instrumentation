@@ -21,12 +21,27 @@ const (
 	EventListener   EventName = "listener"
 )
 
-// Bytes moved in one direction of a connection.
-type Bytes struct {
-	// Delta is the bytes since the connection's previous record.
+// Counter is one of a connection's counters, such as the bytes moved in one
+// direction.
+type Counter struct {
+	// Delta is the count since the connection's previous record.
 	Delta uint64
-	// Total is the bytes since the connection opened.
+	// Total is the count since the connection opened.
 	Total uint64
+}
+
+// TCPHealth is a connection's TCP health, as its reporting socket sees it.
+// Retransmits are what the socket sent again, and drops what it dropped on
+// receive.
+type TCPHealth struct {
+	RTT          time.Duration
+	RTTVariation time.Duration
+	RTTMin       time.Duration
+
+	Retransmits        Counter
+	RetransmittedBytes Counter
+	RTOs               Counter
+	Drops              Counter
 }
 
 // Record is one connection event, or one listener event.
@@ -53,8 +68,12 @@ type Record struct {
 	Owner      Owner
 	OwnerNames OwnerNames
 
-	FromClient Bytes
-	FromServer Bytes
+	FromClient Counter
+	FromServer Counter
+
+	// TCP is set on opened, checkpoint and closed records. A summary has only
+	// the counters' deltas, summed over the folded connections.
+	TCP TCPHealth
 
 	// Individual connections: opened, checkpoint and closed records. Listeners
 	// use ID, NetNS and Preexisting too.
@@ -78,9 +97,14 @@ type Record struct {
 	DurationMax time.Duration
 	DurationSum time.Duration
 	ResetCount  uint64
+	// RTTs holds the RTT at close of each folded connection that had an RTT
+	// sample.
+	RTTs []time.Duration
 
 	// Failed connect attempts.
 	FailureReason FailureReason
+	// SYNRetransmits sums each attempt's handshake retransmits.
+	SYNRetransmits uint64
 
 	// Listeners.
 	ListenerState ListenerState

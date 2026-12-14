@@ -6,6 +6,7 @@
 package export // import "go.opentelemetry.io/obi/pkg/internal/connevents/export"
 
 import (
+	"slices"
 	"strconv"
 	"time"
 
@@ -88,6 +89,7 @@ func putAttributes(m pcommon.Map, r *connevents.Record) {
 		putSummary(m, r)
 	default:
 		putBytes(m, r)
+		putTCP(m, r)
 		putIndividual(m, r)
 	}
 }
@@ -124,10 +126,24 @@ func putDecorations(m pcommon.Map, r *connevents.Record) {
 }
 
 func putBytes(m pcommon.Map, r *connevents.Record) {
-	m.PutInt("bytes.from_client.delta", int64(r.FromClient.Delta))
-	m.PutInt("bytes.from_client.total", int64(r.FromClient.Total))
-	m.PutInt("bytes.from_server.delta", int64(r.FromServer.Delta))
-	m.PutInt("bytes.from_server.total", int64(r.FromServer.Total))
+	putCounter(m, "bytes.from_client", r.FromClient)
+	putCounter(m, "bytes.from_server", r.FromServer)
+}
+
+func putCounter(m pcommon.Map, name string, c connevents.Counter) {
+	m.PutInt(name+".delta", int64(c.Delta))
+	m.PutInt(name+".total", int64(c.Total))
+}
+
+// putTCP sets an individual connection's TCP health.
+func putTCP(m pcommon.Map, r *connevents.Record) {
+	m.PutDouble("tcp.rtt", r.TCP.RTT.Seconds())
+	m.PutDouble("tcp.rtt.variation", r.TCP.RTTVariation.Seconds())
+	m.PutDouble("tcp.rtt.min", r.TCP.RTTMin.Seconds())
+	putCounter(m, "tcp.retransmits", r.TCP.Retransmits)
+	putCounter(m, "tcp.retransmitted_bytes", r.TCP.RetransmittedBytes)
+	putCounter(m, "tcp.rto", r.TCP.RTOs)
+	putCounter(m, "tcp.drops", r.TCP.Drops)
 }
 
 // putOwner sets the process, pod and unit that own the reporting socket, when
@@ -171,11 +187,35 @@ func putSummary(m pcommon.Map, r *connevents.Record) {
 	m.PutDouble("connection.duration.max", r.DurationMax.Seconds())
 	m.PutDouble("connection.duration.sum", r.DurationSum.Seconds())
 	m.PutInt("connection.reset.count", int64(r.ResetCount))
+
+	m.PutInt("tcp.retransmits.delta", int64(r.TCP.Retransmits.Delta))
+	m.PutInt("tcp.retransmitted_bytes.delta", int64(r.TCP.RetransmittedBytes.Delta))
+	m.PutInt("tcp.rto.delta", int64(r.TCP.RTOs.Delta))
+	m.PutInt("tcp.drops.delta", int64(r.TCP.Drops.Delta))
+	putRTTs(m, r.RTTs)
+}
+
+// putRTTs sets the count, min, max and sum of the RTTs of the folded
+// connections that had an RTT sample. The mean is the sum over the count.
+func putRTTs(m pcommon.Map, rtts []time.Duration) {
+	if len(rtts) == 0 {
+		return
+	}
+
+	var sum time.Duration
+	for _, rtt := range rtts {
+		sum += rtt
+	}
+	m.PutInt("tcp.rtt.count", int64(len(rtts)))
+	m.PutDouble("tcp.rtt.min", slices.Min(rtts).Seconds())
+	m.PutDouble("tcp.rtt.max", slices.Max(rtts).Seconds())
+	m.PutDouble("tcp.rtt.sum", sum.Seconds())
 }
 
 func putFailure(m pcommon.Map, r *connevents.Record) {
 	m.PutInt("connection.count", int64(r.Count))
 	m.PutStr("connection.failure.reason", r.FailureReason.String())
+	m.PutInt("tcp.syn_retransmits.sum", int64(r.SYNRetransmits))
 }
 
 func networkType(a *pipe.IPAddr) string {
