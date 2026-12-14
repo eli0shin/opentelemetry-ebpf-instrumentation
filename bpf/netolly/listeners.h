@@ -38,6 +38,13 @@ struct {
     __uint(pinning, OBI_PIN_INTERNAL);
 } listeners SEC(".maps");
 
+// Whether a socket's sk_protocol is TCP. An MPTCP socket carries the
+// addresses and ports of its first TCP subflow. Go listens with MPTCP by
+// default since 1.24, where the kernel enables it.
+static __always_inline bool listener_protocol_is_tcp(const u16 protocol) {
+    return protocol == IPPROTO_TCP || protocol == IPPROTO_MPTCP;
+}
+
 static __always_inline void ipv4_mapped_addr(const __be32 ipv4, struct in6_addr *addr) {
     __builtin_memset(addr, 0, sizeof(*addr));
     addr->in6_u.u6_addr16[5] = 0xffff;

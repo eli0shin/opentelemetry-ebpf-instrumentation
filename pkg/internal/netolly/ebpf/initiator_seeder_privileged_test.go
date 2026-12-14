@@ -41,26 +41,32 @@ var (
 // gets the direction wrong, and the connection opens before the agent
 // starts, so the socket filter never sees its SYN.
 func TestSeedInitiatorsDirectsTCPOpenBeforeTheAgent(t *testing.T) {
+	server := netip.AddrPortFrom(testPeerAddr, 63344)
+
 	for _, tc := range []struct {
 		name      string
+		network   string
+		bind      string
 		multipath bool
 		protocol  int
 	}{
-		{name: "TCP listener", multipath: false, protocol: unix.IPPROTO_TCP},
+		{name: "TCP listener", network: "tcp4", bind: server.String(), protocol: unix.IPPROTO_TCP},
 		// Go listens with MPTCP by default, and a TCP client falls back to TCP
-		{name: "MPTCP listener", multipath: true, protocol: unix.IPPROTO_MPTCP},
+		{name: "MPTCP listener", network: "tcp4", bind: server.String(), multipath: true, protocol: unix.IPPROTO_MPTCP},
+		{name: "IPv4 wildcard listener", network: "tcp4", bind: "0.0.0.0:63344", protocol: unix.IPPROTO_TCP},
+		// a dual-stack socket accepts IPv4 connections as IPv4-mapped addresses
+		{name: "dual-stack wildcard listener", network: "tcp", bind: "[::]:63344", protocol: unix.IPPROTO_TCP},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testSeedTCP(t, tc.multipath, tc.protocol)
+			testSeedTCP(t, server, tc.network, tc.bind, tc.multipath, tc.protocol)
 		})
 	}
 }
 
-func testSeedTCP(t *testing.T, multipath bool, protocol int) {
+func testSeedTCP(t *testing.T, server netip.AddrPort, network, bind string, multipath bool, protocol int) {
 	peerNS := newPeerNetNS(t)
 
 	client := netip.AddrPortFrom(testHostAddr, 40000)
-	server := netip.AddrPortFrom(testPeerAddr, 63344)
 
 	// iter/task_file visits a process's files in descriptor order. Holding the
 	// server's socket below the client's makes the seeding direct the
@@ -75,7 +81,7 @@ func testSeedTCP(t *testing.T, multipath bool, protocol int) {
 		lc.SetMultipathTCP(multipath)
 
 		var err error
-		ln, err = lc.Listen(t.Context(), "tcp4", server.String())
+		ln, err = lc.Listen(t.Context(), network, bind)
 		require.NoError(t, err)
 	})
 	t.Cleanup(func() { ln.Close() })

@@ -358,12 +358,6 @@ static __always_inline struct sock *inet_sock_from_file(struct file *file) {
     return sk;
 }
 
-// An MPTCP socket carries the addresses and ports of its first TCP subflow.
-// Go listens with MPTCP by default since 1.24, where the kernel enables it.
-static __always_inline bool is_tcp_protocol(const u16 protocol) {
-    return protocol == IPPROTO_TCP || protocol == IPPROTO_MPTCP;
-}
-
 static __always_inline void record_udp_bind(const struct sock_common *skc, const u32 tgid) {
     // a connected UDP socket is a client
     if (BPF_CORE_READ(skc, skc_state) == TCP_ESTABLISHED) {
@@ -427,7 +421,7 @@ int obi_iter_task_file_listeners(struct bpf_iter__task_file *ctx) {
 
     const struct sock_common *skc = (const struct sock_common *)sk;
     const u16 protocol = BPF_CORE_READ(sk, sk_protocol);
-    if (is_tcp_protocol(protocol)) {
+    if (listener_protocol_is_tcp(protocol)) {
         listeners_record(skc);
     } else if (protocol == IPPROTO_UDP) {
         record_udp_bind(skc, BPF_CORE_READ(task, tgid));
@@ -455,7 +449,7 @@ int obi_iter_task_file_conns(struct bpf_iter__task_file *ctx) {
     }
 
     const struct sock *sk = inet_sock_from_file(file);
-    if (!sk || !is_tcp_protocol(BPF_CORE_READ(sk, sk_protocol))) {
+    if (!sk || !listener_protocol_is_tcp(BPF_CORE_READ(sk, sk_protocol))) {
         return 0;
     }
 
