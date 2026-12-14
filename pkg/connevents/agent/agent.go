@@ -69,6 +69,9 @@ func (a *ConnectionEvents) Run(ctx context.Context) error {
 		listeners:  tracer.Listeners(),
 		checkpoint: tracer.Checkpoint,
 		events:     events,
+	}, &dropSource{
+		interval: cfg.CheckpointInterval,
+		drain:    tracer.Drops,
 	})
 	if err != nil {
 		return fmt.Errorf("creating the connection events pipeline: %w", err)

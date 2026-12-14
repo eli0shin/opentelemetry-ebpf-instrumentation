@@ -18,6 +18,7 @@ import (
 	"unsafe"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
 	"golang.org/x/sys/unix"
@@ -31,7 +32,7 @@ import (
 )
 
 // $BPF_CLANG and $BPF_CFLAGS are set by the Makefile.
-//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -type conn_record_t -type conn_closed_event_t -type conn_client_hello_event_t -type conn_listener_t -type conn_listener_event_t -type conn_event_type -type listener_state -type conn_role -type conn_role_source -type conn_close_reason -type conn_failure_reason -target $BPF_TARGETS Bpf ../../../../bpf/connevents/connevents.c -- -I../../../../bpf
+//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -type conn_record_t -type conn_closed_event_t -type conn_client_hello_event_t -type conn_listener_t -type conn_listener_event_t -type conn_drop_key_t -type conn_event_type -type listener_state -type conn_role -type conn_role_source -type conn_close_reason -type conn_failure_reason -target $BPF_TARGETS Bpf ../../../../bpf/connevents/connevents.c -- -I../../../../bpf
 
 const (
 	recordSize      = int(unsafe.Sizeof(BpfConnRecordT{}))
@@ -41,8 +42,19 @@ const (
 	listenerEvSize  = int(unsafe.Sizeof(BpfConnListenerEventT{}))
 )
 
-// attachKprobe is a variable so tests can refuse the kprobes.
-var attachKprobe = kprobe.Attach
+const (
+	dropsProgram = "obi_connevents_tp_kfree_skb"
+
+	// BatchLookupAndDelete drains the drops hash in a handful of syscalls.
+	dropsBatchLen = 1024
+)
+
+// attachKprobe is a variable so tests can refuse the kprobes, and
+// readDropReasons so tests can run on a kernel that names no drop reasons.
+var (
+	attachKprobe    = kprobe.Attach
+	readDropReasons = kernelDropReasons
+)
 
 func tlog() *slog.Logger {
 	return slog.With("component", "connevents.Tracer")
@@ -58,13 +70,18 @@ type Tracer struct {
 	checkpoint *link.Iter
 	// listeners are the listening sockets the startup walk found.
 	listeners []connevents.Listener
+
+	// drops is nil when the kernel can't count dropped packets.
+	drops       link.Link
+	dropReasons dropReasonNames
 }
 
 // NewTracer loads the BPF object, attaches the tracepoint and the kprobes,
 // then walks the sockets already open, listening ones included. The probes attach first, so no
 // connection can open, or be accepted, between the walk and the probes unseen.
 // A refused kprobe only loses what it adds (TLS server names, accept-side
-// owners), so it's logged and the tracer runs without it.
+// owners), and the drops program only the drop counts, so each is logged and
+// the tracer runs without it.
 func NewTracer(cfg *config.EBPFTracer) (*Tracer, error) {
 	log := tlog()
 	if err := rlimit.RemoveMemlock(); err != nil {
@@ -78,10 +95,22 @@ func NewTracer(cfg *config.EBPFTracer) (*Tracer, error) {
 	ebpfconvenience.SetupMapSizes(spec, cfg.MapsConfig.GlobalScaleFactor)
 
 	t := &Tracer{log: log}
-	if err := ebpfconvenience.LoadSpec(spec, &t.objects, map[string]any{
-		"g_bpf_debug": cfg.BpfDebug,
-	}, map[string]*ebpf.Map{}, &sync.Mutex{}, "", nil); err != nil {
-		return nil, fmt.Errorf("loading connection events eBPF spec: %w", err)
+	t.dropReasons, err = readDropReasons()
+	if err != nil {
+		log.Warn("can't count dropped packets: the kernel names no drop reasons", "error", err)
+		stubDropsProgram(spec)
+	}
+
+	if err := t.load(spec, cfg); err != nil {
+		if t.dropReasons == nil {
+			return nil, err
+		}
+		log.Warn("can't load the dropped packets program: no drops are counted", "error", err)
+		t.dropReasons = nil
+		stubDropsProgram(spec)
+		if err := t.load(spec, cfg); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := t.attach(); err != nil {
@@ -90,6 +119,26 @@ func NewTracer(cfg *config.EBPFTracer) (*Tracer, error) {
 	}
 
 	return t, nil
+}
+
+func (t *Tracer) load(spec *ebpf.CollectionSpec, cfg *config.EBPFTracer) error {
+	if err := ebpfconvenience.LoadSpec(spec, &t.objects, map[string]any{
+		"g_bpf_debug": cfg.BpfDebug,
+	}, map[string]*ebpf.Map{}, &sync.Mutex{}, "", nil); err != nil {
+		return fmt.Errorf("loading connection events eBPF spec: %w", err)
+	}
+	return nil
+}
+
+// stubDropsProgram swaps the drops program for one that does nothing, which
+// any kernel loads, so the generated objects still bind it.
+func stubDropsProgram(spec *ebpf.CollectionSpec) {
+	spec.Programs[dropsProgram] = &ebpf.ProgramSpec{
+		Name:         "obi_ce_no_drops",
+		Type:         ebpf.Kprobe,
+		Instructions: asm.Instructions{asm.Mov.Imm(asm.R0, 0), asm.Return()},
+		License:      "Dual MIT/GPL",
+	}
 }
 
 func (t *Tracer) attach() error {
@@ -101,6 +150,7 @@ func (t *Tracer) attach() error {
 
 	t.attachSendmsg()
 	t.attachAccept()
+	t.attachDrops()
 
 	// Listener passes before established passes: the established passes take
 	// each socket's role from the listeners the first passes recorded.
@@ -178,6 +228,19 @@ func (t *Tracer) attachAccept() {
 	t.accept = accept
 }
 
+func (t *Tracer) attachDrops() {
+	if t.dropReasons == nil {
+		return
+	}
+
+	drops, err := link.AttachTracing(link.TracingOptions{Program: t.objects.ObiConneventsTpKfreeSkb})
+	if err != nil {
+		t.log.Warn("can't attach the kfree_skb tracepoint: no dropped packets are counted", "error", err)
+		return
+	}
+	t.drops = drops
+}
+
 func runIter(opts link.IterOptions) ([]byte, error) {
 	it, err := link.AttachIter(opts)
 	if err != nil {
@@ -233,9 +296,67 @@ func (t *Tracer) Checkpoint() ([]connevents.Socket, error) {
 	return sockets, nil
 }
 
+// Drops drains the packets dropped since the previous call, summed by reason,
+// IP protocol and ends. It returns none when the kernel can't count them. A
+// drop counted on an entry as the drain deletes it can be lost, and a drain
+// that fails returns the drops it took before failing.
+func (t *Tracer) Drops() ([]*connevents.Drop, error) {
+	if t.drops == nil {
+		return nil, nil
+	}
+
+	counts, drainErr := drainDrops(t.objects.ConnDrops)
+	if drainErr != nil {
+		drainErr = fmt.Errorf("draining the dropped packets: %w", drainErr)
+	}
+
+	drops := make([]*connevents.Drop, 0, len(counts))
+	for key, packets := range counts {
+		drops = append(drops, &connevents.Drop{
+			Attrs: pipe.CommonAttrs{
+				SrcAddr: pipe.IPAddr(key.Src),
+				DstAddr: pipe.IPAddr(key.Dst),
+			},
+			Reason:    t.dropReasons.name(key.Reason),
+			Transport: transport(key.Protocol),
+			Packets:   packets,
+		})
+	}
+	return drops, drainErr
+}
+
+// drainDrops sums each key's per-CPU counts. A key the drain meets twice, as
+// a CPU adds it again mid-drain, is summed once.
+func drainDrops(m *ebpf.Map) (map[BpfConnDropKeyT]uint64, error) {
+	cpus := ebpf.MustPossibleCPU()
+	keys := make([]BpfConnDropKeyT, dropsBatchLen)
+	values := make([]uint64, dropsBatchLen*cpus)
+
+	counts := map[BpfConnDropKeyT]uint64{}
+	cursor := ebpf.MapBatchCursor{}
+	for {
+		n, err := m.BatchLookupAndDelete(&cursor, keys, values, nil)
+		for i := range n {
+			for _, v := range values[i*cpus : (i+1)*cpus] {
+				counts[keys[i]] += v
+			}
+		}
+
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return counts, nil
+		}
+		if err != nil {
+			return counts, err
+		}
+	}
+}
+
 // Close detaches the programs and releases the BPF object.
 func (t *Tracer) Close() error {
 	var errs []error
+	if t.drops != nil {
+		errs = append(errs, t.drops.Close())
+	}
 	if t.checkpoint != nil {
 		errs = append(errs, t.checkpoint.Close())
 	}

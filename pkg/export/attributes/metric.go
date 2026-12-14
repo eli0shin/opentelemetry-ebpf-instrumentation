@@ -696,6 +696,12 @@ var (
 		Unit:    "{segment}",
 		Type:    InstrumentCounter,
 	})
+	NetworkDrops = metric(Name{
+		Section: "obi.network.drops",
+		OTEL:    "obi.network.drops",
+		Unit:    "{packet}",
+		Type:    InstrumentCounter,
+	})
 )
 
 // normalizeMetric will facilitate the user-input in the attributes.enable section.
