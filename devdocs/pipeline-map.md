@@ -123,17 +123,21 @@ interval it reads the open connections with the eBPF storage iterator, and it ta
 connection and failed connect attempt from the ring buffer. The same ring buffer carries each
 client socket's first send when it is a TLS ClientHello, whose server name the tracker adds to that
 connection's records. It sends opened, checkpoint, closed, summary and failed records, which leave
-as logs through the OBI Collector receiver. Before the tracker sees a socket, the source names the
-pod, systemd unit or LXC container that owns it, from the cgroup of the process that opened or
-accepted it, so summaries fold by owner. It finds the cgroup by its ID, the inode number of its
+as logs through the OBI Collector receiver. The source also keeps a `connevents.ListenerInventory`
+of listening TCP sockets: it sends a `listener` record for each one the startup walk finds, and
+another each time the ring buffer reports a socket starting or stopping listening. Before the
+tracker or the inventory sees a socket, the source names the pod, systemd unit or LXC container
+that owns it, from the cgroup of the process that opened, accepted or listened on it, so summaries
+fold by owner. It finds the cgroup by its ID, the inode number of its
 directory in the host's cgroup v2 hierarchy at `/sys/fs/cgroup`, which a container must mount
 read-only.
 
 ```mermaid
 flowchart TD
     classDef optional stroke-dasharray: 3 3;
+    WALK(eBPF<br/>Startup walk<br/>of listeners) --> SRC
     IT(eBPF<br/>Storage Iterator) --> SRC
-    RT(eBPF<br/>Ringbuf of closes,<br/>failed connects<br/>and ClientHellos) --> SRC
+    RT(eBPF<br/>Ringbuf of closes,<br/>failed connects,<br/>ClientHellos<br/>and listener changes) --> SRC
     SRC(Connection events<br/>source) --> K8S
     KIN(Kube informer):::optional --> KSTORE
     KSTORE(Kube Store):::optional --> SRC

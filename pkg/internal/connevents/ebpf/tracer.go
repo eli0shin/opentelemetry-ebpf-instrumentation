@@ -30,12 +30,14 @@ import (
 )
 
 // $BPF_CLANG and $BPF_CFLAGS are set by the Makefile.
-//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -type conn_record_t -type conn_closed_event_t -type conn_client_hello_event_t -type conn_event_type -type conn_role -type conn_role_source -type conn_close_reason -type conn_failure_reason -target $BPF_TARGETS Bpf ../../../../bpf/connevents/connevents.c -- -I../../../../bpf
+//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -type conn_record_t -type conn_closed_event_t -type conn_client_hello_event_t -type conn_listener_t -type conn_listener_event_t -type conn_event_type -type listener_state -type conn_role -type conn_role_source -type conn_close_reason -type conn_failure_reason -target $BPF_TARGETS Bpf ../../../../bpf/connevents/connevents.c -- -I../../../../bpf
 
 const (
 	recordSize      = int(unsafe.Sizeof(BpfConnRecordT{}))
 	closedSize      = int(unsafe.Sizeof(BpfConnClosedEventT{}))
 	clientHelloSize = int(unsafe.Sizeof(BpfConnClientHelloEventT{}))
+	listenerSize    = int(unsafe.Sizeof(BpfConnListenerT{}))
+	listenerEvSize  = int(unsafe.Sizeof(BpfConnListenerEventT{}))
 )
 
 // attachKprobe is a variable so tests can refuse the kprobes.
@@ -53,10 +55,12 @@ type Tracer struct {
 	sendmsg    []io.Closer
 	accept     io.Closer
 	checkpoint *link.Iter
+	// listeners are the listening sockets the startup walk found.
+	listeners []connevents.Listener
 }
 
 // NewTracer loads the BPF object, attaches the tracepoint and the kprobes,
-// then walks the sockets already open. The probes attach first, so no
+// then walks the sockets already open, listening ones included. The probes attach first, so no
 // connection can open, or be accepted, between the walk and the probes unseen.
 // A refused kprobe only loses what it adds (TLS server names, accept-side
 // owners), so it's logged and the tracer runs without it.
@@ -102,10 +106,23 @@ func (t *Tracer) attach() error {
 	for _, p := range []*ebpf.Program{
 		t.objects.ObiConneventsIterTaskListeners,
 		t.objects.ObiConneventsIterTcpListeners,
+	} {
+		out, err := runIter(link.IterOptions{Program: p})
+		if err != nil {
+			return fmt.Errorf("walking the listening sockets with %s: %w", p, err)
+		}
+		listeners, err := parseListeners(out)
+		if err != nil {
+			return fmt.Errorf("walking the listening sockets with %s: %w", p, err)
+		}
+		t.listeners = append(t.listeners, listeners...)
+	}
+
+	for _, p := range []*ebpf.Program{
 		t.objects.ObiConneventsIterTaskEstablished,
 		t.objects.ObiConneventsIterTcpEstablished,
 	} {
-		if err := runIter(link.IterOptions{Program: p}); err != nil {
+		if _, err := runIter(link.IterOptions{Program: p}); err != nil {
 			return fmt.Errorf("walking the open sockets with %s: %w", p, err)
 		}
 	}
@@ -160,15 +177,14 @@ func (t *Tracer) attachAccept() {
 	t.accept = accept
 }
 
-func runIter(opts link.IterOptions) error {
+func runIter(opts link.IterOptions) ([]byte, error) {
 	it, err := link.AttachIter(opts)
 	if err != nil {
-		return fmt.Errorf("attaching: %w", err)
+		return nil, fmt.Errorf("attaching: %w", err)
 	}
 	defer it.Close()
 
-	_, err = readIter(it)
-	return err
+	return readIter(it)
 }
 
 func readIter(it *link.Iter) ([]byte, error) {
@@ -189,6 +205,13 @@ func readIter(it *link.Iter) ([]byte, error) {
 // ClientHellos.
 func (t *Tracer) EventsMap() *ebpf.Map {
 	return t.objects.ConnEvents
+}
+
+// Listeners returns the listening sockets the startup walk found, once for
+// each process holding one, and once more when the agent's own network
+// namespace holds it.
+func (t *Tracer) Listeners() []connevents.Listener {
+	return t.listeners
 }
 
 // Checkpoint returns every connection the agent tracks, with its current byte
@@ -252,6 +275,13 @@ func ParseEvent(raw []byte) (connevents.Event, error) {
 			ID:   ev.Id,
 			Data: bytes.Clone(ev.Data[:n]),
 		}}, nil
+	case BpfConnEventTypeConnEventListener:
+		if len(raw) < listenerEvSize {
+			return connevents.Event{}, fmt.Errorf("listener event is %d bytes, want %d", len(raw), listenerEvSize)
+		}
+		ev := (*BpfConnListenerEventT)(unsafe.Pointer(unsafe.SliceData(raw)))
+		l := parseListener(&ev.Listener)
+		return connevents.Event{Listener: &l}, nil
 	default:
 		return connevents.Event{}, fmt.Errorf("unknown connection event type %d", raw[0])
 	}
@@ -286,6 +316,48 @@ func parseRecord(rec *BpfConnRecordT) connevents.Socket {
 		s.ClosedAt = timing.KernelTime(rec.ClosedNs)
 	}
 	return s
+}
+
+func parseListeners(out []byte) ([]connevents.Listener, error) {
+	if len(out)%listenerSize != 0 {
+		return nil, fmt.Errorf("listener iterator wrote %d bytes, not a multiple of %d", len(out), listenerSize)
+	}
+
+	listeners := make([]connevents.Listener, 0, len(out)/listenerSize)
+	for off := 0; off < len(out); off += listenerSize {
+		listeners = append(listeners, parseListener((*BpfConnListenerT)(unsafe.Pointer(&out[off]))))
+	}
+	return listeners, nil
+}
+
+// parseListener reads one conn_listener_t, as the startup walk writes it and
+// the tracepoint sends it.
+func parseListener(l *BpfConnListenerT) connevents.Listener {
+	out := connevents.Listener{
+		ID:    l.Id,
+		State: listenerState(l.State),
+		Addr:  pipe.IPAddr(l.Addr),
+		Port:  l.Port,
+		NetNS: l.Netns,
+		Owner: connevents.Owner{
+			PID:      l.Owner.Pid,
+			Comm:     unix.ByteSliceToString(l.Owner.Comm[:]),
+			CgroupID: l.Owner.CgroupId,
+		},
+	}
+	if l.TimeNs != 0 {
+		out.Time = timing.KernelTime(l.TimeNs)
+	}
+	return out
+}
+
+func listenerState(s uint8) connevents.ListenerState {
+	switch BpfListenerState(s) {
+	case BpfListenerStateListenerStateStopped:
+		return connevents.ListenerStopped
+	default:
+		return connevents.ListenerListening
+	}
 }
 
 func role(r uint8) connevents.Role {

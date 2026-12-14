@@ -45,9 +45,14 @@ func closed(s connevents.Socket) connevents.Event {
 	return connevents.Event{Closed: &s}
 }
 
-func noNames(*connevents.Socket) {}
+func noNames(connevents.Owner) connevents.OwnerNames { return connevents.OwnerNames{} }
 
-func startSource(t *testing.T, checkpoint func() ([]connevents.Socket, error), nameOwner func(*connevents.Socket)) (chan<- connevents.Event, <-chan []*connevents.Record) {
+func startSource(t *testing.T, checkpoint func() ([]connevents.Socket, error), nameOwner func(connevents.Owner) connevents.OwnerNames) (chan<- connevents.Event, <-chan []*connevents.Record) {
+	t.Helper()
+	return startSourceWithListeners(t, nil, checkpoint, nameOwner)
+}
+
+func startSourceWithListeners(t *testing.T, listeners []connevents.Listener, checkpoint func() ([]connevents.Socket, error), nameOwner func(connevents.Owner) connevents.OwnerNames) (chan<- connevents.Event, <-chan []*connevents.Record) {
 	t.Helper()
 	events := make(chan connevents.Event)
 	out := msg.NewQueue[[]*connevents.Record](msg.ChannelBufferLen(10))
@@ -57,7 +62,9 @@ func startSource(t *testing.T, checkpoint func() ([]connevents.Socket, error), n
 	src := &source{
 		interval:   testInterval,
 		tracker:    connevents.NewTracker(time.Now(), testInterval, 5*testInterval),
+		inventory:  connevents.NewListenerInventory(time.Now()),
 		nameOwner:  nameOwner,
+		listeners:  listeners,
 		checkpoint: checkpoint,
 		events:     events,
 		out:        out,
@@ -122,7 +129,7 @@ func TestSourceKeepsCheckpointingAfterAFailedCheckpoint(t *testing.T) {
 }
 
 func TestSourceNamesOwnersBeforeFoldingThem(t *testing.T) {
-	inUnit := func(s *connevents.Socket) { s.OwnerNames.Unit = "app.service" }
+	inUnit := func(connevents.Owner) connevents.OwnerNames { return connevents.OwnerNames{Unit: "app.service"} }
 	closes, records := startSource(t, func() ([]connevents.Socket, error) { return nil, nil }, inUnit)
 
 	for id, pid := range []uint32{100, 101} {
@@ -135,6 +142,43 @@ func TestSourceNamesOwnersBeforeFoldingThem(t *testing.T) {
 	require.Len(t, summary, 1, "the unit's two processes fold into one summary")
 	assert.Equal(t, uint64(2), summary[0].Count)
 	assert.Equal(t, "app.service", summary[0].OwnerNames.Unit)
+}
+
+func testListener(id uint64) connevents.Listener {
+	return connevents.Listener{
+		ID:    id,
+		State: connevents.ListenerListening,
+		Addr:  pipe.IPAddr(net.ParseIP("10.0.0.1").To16()),
+		Port:  8080,
+		Owner: connevents.Owner{PID: 100, Comm: "web"},
+	}
+}
+
+func TestSourceReportsListenersAtStartupAndAsTheyChange(t *testing.T) {
+	inUnit := func(connevents.Owner) connevents.OwnerNames { return connevents.OwnerNames{Unit: "web.service"} }
+	events, records := startSourceWithListeners(t, []connevents.Listener{testListener(1)},
+		func() ([]connevents.Socket, error) { return nil, nil }, inUnit)
+
+	startup := testutil.ReadChannel(t, records, testTimeout)
+	require.Len(t, startup, 1)
+	assert.Equal(t, connevents.EventListener, startup[0].Event)
+	assert.True(t, startup[0].Preexisting)
+	assert.Equal(t, "web.service", startup[0].OwnerNames.Unit, "the source names the owner")
+
+	started := testListener(2)
+	started.Time = time.Now()
+	events <- connevents.Event{Listener: &started}
+	events <- connevents.Event{Listener: &connevents.Listener{ID: 1, State: connevents.ListenerStopped, Time: time.Now()}}
+
+	want := []connevents.ListenerState{connevents.ListenerListening, connevents.ListenerStopped}
+	for _, state := range want {
+		r := testutil.ReadChannel(t, records, testTimeout)
+		require.Len(t, r, 1)
+		assert.Equal(t, connevents.EventListener, r[0].Event)
+		assert.Equal(t, state, r[0].ListenerState)
+		assert.False(t, r[0].Preexisting)
+		assert.Equal(t, "web.service", r[0].OwnerNames.Unit)
+	}
 }
 
 func TestUntilNextTickAlignsToTheInterval(t *testing.T) {

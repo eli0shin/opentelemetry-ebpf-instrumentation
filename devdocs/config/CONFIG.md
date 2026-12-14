@@ -149,7 +149,7 @@ Route53MetadataConfig maps A/AAAA records to fully qualified names. Aliases, CNA
 
 ## `connection_events`
 
-ConnectionEventsConfig enables TCP connection events: an opened record, a checkpoint record every interval while bytes move or every heartbeat while idle, and a closed record for each connection alive at a checkpoint, plus a summary per interval of the connections that opened and closed in between, and a failure record per interval of the connect attempts that never established. The records are sent as logs through the OBI Collector receiver's logs pipeline, and decorated from the same network.cidrs and Kubernetes metadata as the network flows.
+ConnectionEventsConfig enables TCP connection events: an opened record, a checkpoint record every interval while bytes move or every heartbeat while idle, and a closed record for each connection alive at a checkpoint, plus a summary per interval of the connections that opened and closed in between, and a failure record per interval of the connect attempts that never established. It also sends a listener record for each listening TCP socket at startup, and whenever a socket starts or stops listening. The records are sent as logs through the OBI Collector receiver's logs pipeline, and decorated from the same network.cidrs and Kubernetes metadata as the network flows.
 
 | YAML Path | Type | Env Var | Default | Values | Deprecated | Description |
 |---|---|---|---|---|---|---|

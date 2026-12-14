@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package connevents turns what the kernel reports about TCP sockets into
-// connection event records: opened, checkpoint, closed and summary.
+// connection event records: opened, checkpoint, closed, summary and failed,
+// and into listener records.
 package connevents // import "go.opentelemetry.io/obi/pkg/internal/connevents"
 
 import (
@@ -162,6 +163,7 @@ type ClientHello struct {
 type Event struct {
 	Closed      *Socket
 	ClientHello *ClientHello
+	Listener    *Listener
 }
 
 func (s *Socket) clientServer() (client, server pipe.IPAddr, clientPort, serverPort uint16) {

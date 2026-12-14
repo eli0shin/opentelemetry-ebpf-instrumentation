@@ -9,7 +9,9 @@
 // and reported once more when the socket closes. A client socket's first send
 // is reported too when it is a TLS ClientHello, for its server name. The
 // storage also holds the connection's owner: the task that called connect() or
-// accept(), or that held the socket when the agent started.
+// accept(), or that held the socket when the agent started. Listening sockets
+// are reported too: by the startup walk, and when one starts or stops
+// listening.
 
 #include <bpfcore/vmlinux.h>
 #include <bpfcore/bpf_helpers.h>
@@ -54,6 +56,9 @@ char __license[] SEC("license") = "Dual MIT/GPL";
 const conn_record_t *unused_conn_record __attribute__((unused));
 const conn_closed_event_t *unused_conn_closed_event __attribute__((unused));
 const conn_client_hello_event_t *unused_conn_client_hello_event __attribute__((unused));
+const conn_listener_t *unused_conn_listener __attribute__((unused));
+const conn_listener_event_t *unused_conn_listener_event __attribute__((unused));
+const enum listener_state *unused_listener_state __attribute__((unused));
 const enum conn_event_type *unused_conn_event_type __attribute__((unused));
 const enum conn_role *unused_conn_role __attribute__((unused));
 const enum conn_role_source *unused_conn_role_source __attribute__((unused));
@@ -355,6 +360,71 @@ static __always_inline void report_failure(struct sock *sk, const u8 role) {
     }
 }
 
+// Whether sk is the TCP subflow behind an MPTCP socket. An MPTCP listener is
+// reported as its MPTCP socket, which the task holds, and not as its subflow.
+static __always_inline bool is_mptcp_subflow(const struct sock *sk) {
+    if (!bpf_core_field_exists(((struct tcp_sock *)0)->is_mptcp)) {
+        return false;
+    }
+    return BPF_CORE_READ((const struct tcp_sock *)sk, is_mptcp);
+}
+
+// Whether sk is a listener the agent reports: a TCP socket, or an MPTCP one.
+static __always_inline bool is_reported_listener(const struct sock *sk) {
+    const u16 protocol = BPF_CORE_READ(sk, sk_protocol);
+    if (protocol == IPPROTO_MPTCP) {
+        return true;
+    }
+    return protocol == IPPROTO_TCP && !is_mptcp_subflow(sk);
+}
+
+// Fills l with a listening socket's local end. owner may be NULL.
+static __always_inline void
+fill_listener(conn_listener_t *l, struct sock *sk, struct task_struct *owner) {
+    l->id = bpf_get_socket_cookie(sk);
+    sock_local_addr(&sk->__sk_common, (struct in6_addr *)l->addr);
+    l->netns = sock_netns(sk);
+    l->port = BPF_CORE_READ(sk, __sk_common.skc_num);
+    l->state = listener_state_listening;
+    if (owner) {
+        set_owner(&l->owner, owner);
+    }
+}
+
+// CLOSE→LISTEN runs inside listen(), so the current task owns the listener. A
+// listen() without a bind() takes its port after this transition, so that
+// rare listener isn't reported.
+static __always_inline void report_listening(struct sock *sk) {
+    if (BPF_CORE_READ(sk, __sk_common.skc_num) == 0) {
+        return;
+    }
+
+    conn_listener_event_t *const ev = bpf_ringbuf_reserve(&conn_events, sizeof(*ev), 0);
+    if (!ev) {
+        return;
+    }
+
+    __builtin_memset(ev, 0, sizeof(*ev));
+    ev->type = conn_event_listener;
+    fill_listener(&ev->listener, sk, (struct task_struct *)bpf_get_current_task());
+    ev->listener.time_ns = bpf_ktime_get_ns();
+    bpf_ringbuf_submit(ev, 0);
+}
+
+static __always_inline void report_stopped_listening(struct sock *sk) {
+    conn_listener_event_t *const ev = bpf_ringbuf_reserve(&conn_events, sizeof(*ev), 0);
+    if (!ev) {
+        return;
+    }
+
+    __builtin_memset(ev, 0, sizeof(*ev));
+    ev->type = conn_event_listener;
+    ev->listener.id = bpf_get_socket_cookie(sk);
+    ev->listener.time_ns = bpf_ktime_get_ns();
+    ev->listener.state = listener_state_stopped;
+    bpf_ringbuf_submit(ev, 0);
+}
+
 // A BTF tracepoint, which needs no tracefs, so it attaches where tracefs isn't
 // mounted. Its arguments are those of trace_inet_sock_set_state(const struct
 // sock *sk, const int oldstate, const int newstate).
@@ -363,6 +433,19 @@ int obi_connevents_tp_inet_sock_set_state(const u64 *ctx) {
     struct sock *const sk = (struct sock *)ctx[0];
     const int oldstate = (int)ctx[1];
     const int newstate = (int)ctx[2];
+
+    if (oldstate == TCP_CLOSE && newstate == TCP_LISTEN) {
+        if (is_reported_listener(sk)) {
+            report_listening(sk);
+        }
+        return 0;
+    }
+    if (oldstate == TCP_LISTEN && newstate == TCP_CLOSE) {
+        if (is_reported_listener(sk)) {
+            report_stopped_listening(sk);
+        }
+        return 0;
+    }
 
     if (!sock_is_tcp(sk)) {
         return 0;
@@ -442,8 +525,26 @@ int BPF_KPROBE(obi_connevents_kprobe_tcp_sendmsg,
 }
 
 // The startup walk. Both iterators run a listener pass over every socket
-// first, then an established pass that gives each established connection
-// without storage its storage and its role from the listener rule.
+// first, which also writes each listening socket out with the task holding it,
+// then an established pass that gives each established connection without
+// storage its storage and its role from the listener rule.
+
+// owner may be NULL, for a socket no task holds.
+static __always_inline void
+walk_listener(struct seq_file *seq, struct sock *sk, struct task_struct *owner) {
+    if (BPF_CORE_READ(sk, __sk_common.skc_state) != TCP_LISTEN) {
+        return;
+    }
+
+    listeners_record(&sk->__sk_common);
+    if (!is_reported_listener(sk)) {
+        return;
+    }
+
+    conn_listener_t l = {};
+    fill_listener(&l, sk, owner);
+    bpf_seq_write(seq, &l, sizeof(l));
+}
 
 static __always_inline void walk_established(struct sock *sk, struct task_struct *task) {
     if (BPF_CORE_READ(sk, __sk_common.skc_state) != TCP_ESTABLISHED) {
@@ -496,7 +597,7 @@ SEC("iter/task_file")
 int obi_connevents_iter_task_listeners(struct bpf_iter__task_file *ctx) {
     struct sock *const sk = stream_sock_from_file(ctx->file);
     if (sk && listener_protocol_is_tcp(BPF_CORE_READ(sk, sk_protocol))) {
-        listeners_record(&sk->__sk_common);
+        walk_listener(ctx->meta->seq, sk, ctx->task);
     }
     return 0;
 }
@@ -516,7 +617,7 @@ SEC("iter/tcp")
 int obi_connevents_iter_tcp_listeners(struct bpf_iter__tcp *ctx) {
     struct sock_common *const skc = ctx->sk_common;
     if (skc) {
-        listeners_record(skc);
+        walk_listener(ctx->meta->seq, (struct sock *)skc, NULL);
     }
     return 0;
 }

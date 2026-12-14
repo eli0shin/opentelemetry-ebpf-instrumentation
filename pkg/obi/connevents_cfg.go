@@ -14,9 +14,11 @@ import (
 // idle, and a closed record for each connection alive at a checkpoint, plus a
 // summary per interval of the connections that opened and closed in between,
 // and a failure record per interval of the connect attempts that never
-// established. The records are sent as logs through the OBI Collector receiver's logs
-// pipeline, and decorated from the same network.cidrs and Kubernetes metadata
-// as the network flows.
+// established. It also sends a listener record for each listening TCP socket
+// at startup, and whenever a socket starts or stops listening. The records are
+// sent as logs through the OBI Collector receiver's logs pipeline, and
+// decorated from the same network.cidrs and Kubernetes metadata as the network
+// flows.
 type ConnectionEventsConfig struct {
 	Enable bool `yaml:"enable" env:"OTEL_EBPF_CONNECTION_EVENTS_ENABLE" validate:"boolean"`
 	// CheckpointInterval sets how often each open connection's bytes are read,

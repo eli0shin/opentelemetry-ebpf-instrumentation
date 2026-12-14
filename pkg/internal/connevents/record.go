@@ -18,6 +18,7 @@ const (
 	EventClosed     EventName = "connection.closed"
 	EventSummary    EventName = "connection.summary"
 	EventFailed     EventName = "connection.failed"
+	EventListener   EventName = "listener"
 )
 
 // Bytes moved in one direction of a connection.
@@ -28,7 +29,7 @@ type Bytes struct {
 	Total uint64
 }
 
-// Record is one connection event.
+// Record is one connection event, or one listener event.
 type Record struct {
 	Event EventName
 	Time  time.Time
@@ -36,7 +37,8 @@ type Record struct {
 	// Attrs names the client as the source and the server as the destination,
 	// so the shared decorators fill k8s.src.*, k8s.dst.*, src.cidr and dst.cidr
 	// for the client and the server. Summaries and failures have no client
-	// port.
+	// port. A listener's listening end is the destination, and it has no
+	// source.
 	Attrs pipe.CommonAttrs
 
 	Role Role
@@ -54,7 +56,8 @@ type Record struct {
 	FromClient Bytes
 	FromServer Bytes
 
-	// Individual connections: opened, checkpoint and closed records.
+	// Individual connections: opened, checkpoint and closed records. Listeners
+	// use ID, NetNS and Preexisting too.
 	ID          uint64
 	RoleSource  RoleSource
 	NetNS       uint32
@@ -75,6 +78,9 @@ type Record struct {
 
 	// Failed connect attempts.
 	FailureReason FailureReason
+
+	// Listeners.
+	ListenerState ListenerState
 }
 
 // RecordAttrs gives the pipeline's decorators access to a record's ends.

@@ -96,11 +96,6 @@ func NewOwnerNamer(ctx context.Context, k8sInformer *kube.MetadataProvider) (*Ow
 	return n, nil
 }
 
-// Name sets s.OwnerNames from the cgroup of s.Owner.
-func (n *OwnerNamer) Name(s *Socket) {
-	s.OwnerNames = n.name(s.Owner)
-}
-
 func newOwnerNamer(cgroupRoot string) (*OwnerNamer, error) {
 	cgroups, err := simplelru.NewLRU[uint64, OwnerNames](ownerCgroupsCacheLen, nil)
 	if err != nil {
@@ -126,7 +121,8 @@ func warnUnlessHostHierarchy(root string) {
 	}
 }
 
-func (n *OwnerNamer) name(o Owner) OwnerNames {
+// Name names the cgroup of the owner o.
+func (n *OwnerNamer) Name(o Owner) OwnerNames {
 	if o.CgroupID == 0 {
 		return OwnerNames{}
 	}

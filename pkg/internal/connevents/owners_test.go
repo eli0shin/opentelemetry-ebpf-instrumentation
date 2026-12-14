@@ -98,9 +98,9 @@ func TestOwnerNamerNamesACgroupByItsID(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, OwnerNames{Unit: "ssh.service"},
-		n.name(Owner{PID: 10, Comm: "sshd", CgroupID: cgroupID(t, root, "system.slice/ssh.service")}))
+		n.Name(Owner{PID: 10, Comm: "sshd", CgroupID: cgroupID(t, root, "system.slice/ssh.service")}))
 	assert.Equal(t, OwnerNames{Unit: "cron.service"},
-		n.name(Owner{PID: 11, Comm: "cron", CgroupID: cgroupID(t, root, "system.slice/cron.service")}))
+		n.Name(Owner{PID: 11, Comm: "cron", CgroupID: cgroupID(t, root, "system.slice/cron.service")}))
 }
 
 func TestOwnerNamerNamesAProcessThatExitedBeforeItWasNamed(t *testing.T) {
@@ -109,7 +109,7 @@ func TestOwnerNamerNamesAProcessThatExitedBeforeItWasNamed(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, OwnerNames{ContainerID: testContainerID},
-		n.name(Owner{PID: exitedPID(t), Comm: "curl", CgroupID: cgroupID(t, root, testPodCgroup)}))
+		n.Name(Owner{PID: exitedPID(t), Comm: "curl", CgroupID: cgroupID(t, root, testPodCgroup)}))
 }
 
 func TestOwnerNamerNamesTheAgentsOwnPod(t *testing.T) {
@@ -126,7 +126,7 @@ func TestOwnerNamerNamesTheAgentsOwnPod(t *testing.T) {
 	}
 
 	assert.Equal(t, OwnerNames{ContainerID: testContainerID, PodName: "o2-flows-abc", PodNamespace: "openobserve"},
-		n.name(Owner{PID: uint32(os.Getpid()), Comm: "otelcol-obi", CgroupID: cgroupID(t, root, testPodCgroup)}))
+		n.Name(Owner{PID: uint32(os.Getpid()), Comm: "otelcol-obi", CgroupID: cgroupID(t, root, testPodCgroup)}))
 }
 
 func TestOwnerNamerNamesACgroupCreatedSinceTheHierarchyWasRead(t *testing.T) {
@@ -134,11 +134,11 @@ func TestOwnerNamerNamesACgroupCreatedSinceTheHierarchyWasRead(t *testing.T) {
 	n, err := newOwnerNamer(root)
 	require.NoError(t, err)
 	require.Equal(t, OwnerNames{Unit: "ssh.service"},
-		n.name(Owner{PID: 10, CgroupID: cgroupID(t, root, "system.slice/ssh.service")}))
+		n.Name(Owner{PID: 10, CgroupID: cgroupID(t, root, "system.slice/ssh.service")}))
 
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "lxc/101/ns/system.slice/nginx.service"), 0o755))
 	assert.Equal(t, OwnerNames{Unit: "lxc/101"},
-		n.name(Owner{PID: 11, CgroupID: cgroupID(t, root, "lxc/101/ns/system.slice/nginx.service")}))
+		n.Name(Owner{PID: 11, CgroupID: cgroupID(t, root, "lxc/101/ns/system.slice/nginx.service")}))
 }
 
 func TestOwnerNamerKeepsTheNamesOfARemovedCgroup(t *testing.T) {
@@ -146,10 +146,10 @@ func TestOwnerNamerKeepsTheNamesOfARemovedCgroup(t *testing.T) {
 	n, err := newOwnerNamer(root)
 	require.NoError(t, err)
 	id := cgroupID(t, root, testPodCgroup)
-	require.Equal(t, OwnerNames{ContainerID: testContainerID}, n.name(Owner{PID: 10, CgroupID: id}))
+	require.Equal(t, OwnerNames{ContainerID: testContainerID}, n.Name(Owner{PID: 10, CgroupID: id}))
 
 	require.NoError(t, os.RemoveAll(filepath.Join(root, "kubepods")))
-	assert.Equal(t, OwnerNames{ContainerID: testContainerID}, n.name(Owner{PID: 10, CgroupID: id}))
+	assert.Equal(t, OwnerNames{ContainerID: testContainerID}, n.Name(Owner{PID: 10, CgroupID: id}))
 }
 
 func TestOwnerNamerSkipsACgroupNotInTheHierarchy(t *testing.T) {
@@ -157,7 +157,7 @@ func TestOwnerNamerSkipsACgroupNotInTheHierarchy(t *testing.T) {
 	n, err := newOwnerNamer(root)
 	require.NoError(t, err)
 
-	assert.Equal(t, OwnerNames{}, n.name(Owner{PID: 10, CgroupID: cgroupID(t, t.TempDir(), ".")}))
+	assert.Equal(t, OwnerNames{}, n.Name(Owner{PID: 10, CgroupID: cgroupID(t, t.TempDir(), ".")}))
 }
 
 func TestOwnerNamerNamesThePodOfAContainer(t *testing.T) {
@@ -172,16 +172,16 @@ func TestOwnerNamerNamesThePodOfAContainer(t *testing.T) {
 		return "", ""
 	}
 	id := cgroupID(t, root, testPodCgroup)
-	require.Equal(t, OwnerNames{ContainerID: testContainerID}, n.name(Owner{PID: 10, CgroupID: id}))
+	require.Equal(t, OwnerNames{ContainerID: testContainerID}, n.Name(Owner{PID: 10, CgroupID: id}))
 
 	podKnown = true
 	assert.Equal(t, OwnerNames{ContainerID: testContainerID, PodName: "web-abc", PodNamespace: "default"},
-		n.name(Owner{PID: 10, CgroupID: id}), "the informer learned of the pod after its cgroup was named")
+		n.Name(Owner{PID: 10, CgroupID: id}), "the informer learned of the pod after its cgroup was named")
 }
 
 func TestOwnerNamerSkipsAnUnknownOwner(t *testing.T) {
 	n, err := newOwnerNamer(t.TempDir())
 	require.NoError(t, err)
 
-	assert.Equal(t, OwnerNames{}, n.name(Owner{}))
+	assert.Equal(t, OwnerNames{}, n.Name(Owner{}))
 }

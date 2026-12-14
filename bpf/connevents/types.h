@@ -45,6 +45,12 @@ enum conn_failure_reason : u8 {
 enum conn_event_type : u8 {
     conn_event_closed = 1,
     conn_event_client_hello = 2,
+    conn_event_listener = 3,
+};
+
+enum listener_state : u8 {
+    listener_state_listening = 1,
+    listener_state_stopped = 2,
 };
 
 // How much of a client's first send is captured. The server name sits near the
@@ -97,6 +103,26 @@ typedef struct conn_closed_event {
     u8 _pad[7];
     conn_record_t rec;
 } conn_closed_event_t;
+
+// A listening TCP socket, as the startup walk writes it and as the tracepoint
+// sends it when the socket starts or stops listening. A stopped listener has
+// only its id, state and time: user space knows the rest from its start.
+typedef struct conn_listener {
+    u64 id;                  // the socket cookie
+    u64 time_ns;             // bpf_ktime_get_ns() at the change; 0 from the startup walk
+    u8 addr[IP_V6_ADDR_LEN]; // the bound address, IPv4-mapped for IPv4
+    u32 netns;
+    u16 port;
+    u8 state; // enum listener_state
+    u8 _pad[1];
+    conn_owner_t owner;
+} conn_listener_t;
+
+typedef struct conn_listener_event {
+    u8 type; // conn_event_listener
+    u8 _pad[7];
+    conn_listener_t listener;
+} conn_listener_event_t;
 
 // The start of a client socket's first send, when it is a TLS ClientHello.
 typedef struct conn_client_hello_event {
