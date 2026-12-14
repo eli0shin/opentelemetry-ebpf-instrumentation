@@ -301,7 +301,10 @@ func (t *Tracker) fold(s *Socket) {
 
 	r.FromClient.Total += s.bytesFromClient()
 	r.FromServer.Total += s.bytesFromServer()
-	r.RTTs = append(r.RTTs, s.TCP.RTT)
+	// An RTT of 0 means the socket had no RTT sample.
+	if s.TCP.RTT > 0 {
+		r.RTTs = append(r.RTTs, s.TCP.RTT)
+	}
 
 	// A connection opened since the previous checkpoint moved all its bytes in
 	// that interval. One open when the agent started, which closed before the

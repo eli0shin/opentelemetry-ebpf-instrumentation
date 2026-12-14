@@ -97,7 +97,8 @@ type Record struct {
 	DurationMax time.Duration
 	DurationSum time.Duration
 	ResetCount  uint64
-	// RTTs holds each folded connection's RTT at its close.
+	// RTTs holds the RTT at close of each folded connection that had an RTT
+	// sample.
 	RTTs []time.Duration
 
 	// Failed connect attempts.

@@ -195,8 +195,9 @@ func putSummary(m pcommon.Map, r *connevents.Record) {
 	putRTTs(m, r.RTTs)
 }
 
-// putRTTs sets the min, max and sum of the folded connections' RTTs. The mean
-// is the sum over connection.count.
+// putRTTs sets the min, max and sum of the RTTs of the folded connections that
+// had an RTT sample. With every connection sampled, the mean is the sum over
+// connection.count.
 func putRTTs(m pcommon.Map, rtts []time.Duration) {
 	if len(rtts) == 0 {
 		return

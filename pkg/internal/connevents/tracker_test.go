@@ -702,3 +702,21 @@ func TestFailedAttemptsSumTheirSYNRetransmits(t *testing.T) {
 	assert.Equal(t, uint64(2), records[0].Count)
 	assert.Equal(t, uint64(5), records[0].SYNRetransmits)
 }
+
+func TestSummaryLeavesOutTheRTTOfAConnectionWithNoSample(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+
+	measured := withTCP(clientSocket(1, 10, 20), retransmitting(0, 0))
+	measured.TCP.RTT = 3 * time.Millisecond
+	tr.Close(closedAt(measured, start.Add(10*time.Second), CloseReasonNormal))
+
+	unmeasured := clientSocket(2, 10, 20)
+	unmeasured.LocalPort = 40001
+	tr.Close(closedAt(unmeasured, start.Add(20*time.Second), CloseReasonNormal))
+
+	records := tr.Tick(tickAt(1), nil)
+
+	require.Len(t, records, 1)
+	assert.Equal(t, uint64(2), records[0].Count)
+	assert.Equal(t, []time.Duration{3 * time.Millisecond}, records[0].RTTs, "an RTT of 0 is no sample")
+}

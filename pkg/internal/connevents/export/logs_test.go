@@ -371,3 +371,29 @@ func TestListenerHeartbeatRecord(t *testing.T) {
 	assert.Equal(t, "listening", m["listener.state"])
 	assert.Equal(t, true, m["listener.heartbeat"])
 }
+
+func TestSummaryRTTsComeFromTheFoldedConnectionsWithASample(t *testing.T) {
+	tr := connevents.NewTracker(at, time.Minute, 5*time.Minute)
+	for id, rtt := range []time.Duration{0, 4 * time.Millisecond, 2 * time.Millisecond} {
+		tr.Close(&connevents.Socket{
+			ID:          uint64(id + 1),
+			Role:        connevents.RoleClient,
+			RoleSource:  connevents.RoleSourceHandshake,
+			LocalAddr:   pipe.IPAddr(net.ParseIP("10.0.0.1").To16()),
+			RemoteAddr:  pipe.IPAddr(net.ParseIP("10.0.0.2").To16()),
+			LocalPort:   uint16(40000 + id),
+			RemotePort:  443,
+			OpenedAt:    at,
+			ClosedAt:    at.Add(time.Second),
+			CloseReason: connevents.CloseReasonNormal,
+			TCP:         connevents.TCPStats{RTT: rtt},
+		})
+	}
+
+	m := onlyRecord(t, Logs(tr.Tick(at.Add(time.Minute), nil))).Attributes().AsRaw()
+
+	assert.Equal(t, int64(3), m["connection.count"])
+	assert.InDelta(t, 0.002, m["tcp.rtt.min"], 1e-9, "not the 0 of the connection with no sample")
+	assert.InDelta(t, 0.004, m["tcp.rtt.max"], 1e-9)
+	assert.InDelta(t, 0.006, m["tcp.rtt.sum"], 1e-9)
+}
