@@ -214,21 +214,18 @@ func TestOwnerAttributes(t *testing.T) {
 	assert.NotContains(t, m, "systemd.unit")
 }
 
-func TestUnitOwnerAttributes(t *testing.T) {
+func TestUnitOwnedSummaryHasNoProcess(t *testing.T) {
 	lr := onlyRecord(t, Logs([]*connevents.Record{{
 		Event:      connevents.EventSummary,
 		Time:       at,
 		Attrs:      ends("10.0.0.1", "10.0.0.2", 0, 443),
 		Role:       connevents.RoleServer,
-		Owner:      connevents.Owner{PID: 77, Comm: "sshd", CgroupID: 5},
 		OwnerNames: connevents.OwnerNames{Unit: "ssh.service"},
 	}}))
 
 	m := lr.Attributes().AsRaw()
-	assert.Equal(t, int64(77), m["process.pid"])
-	assert.Equal(t, "sshd", m["process.executable.name"])
 	assert.Equal(t, "ssh.service", m["systemd.unit"])
-	for _, k := range []string{"container.id", "k8s.pod.name", "k8s.namespace.name"} {
+	for _, k := range []string{"process.pid", "process.executable.name", "container.id", "k8s.pod.name", "k8s.namespace.name"} {
 		assert.NotContains(t, m, k)
 	}
 }

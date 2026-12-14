@@ -14,10 +14,8 @@ import (
 	"go.opentelemetry.io/obi/pkg/pipe/swarm"
 )
 
-// buildPipeline connects the source to the owner decorator, which names the
-// pod, unit or LXC container owning each reporting socket, then to the
-// Kubernetes and CIDR decorators, which name each end as they name a flow's
-// ends, and to the exporters.
+// buildPipeline connects the source to the Kubernetes and CIDR decorators,
+// which name each end as they name a flow's ends, and to the exporters.
 func (a *ConnectionEvents) buildPipeline(ctx context.Context, src *source) (*swarm.Runner, error) {
 	swi := &swarm.Instancer{}
 
@@ -25,13 +23,9 @@ func (a *ConnectionEvents) buildPipeline(ctx context.Context, src *source) (*swa
 	src.out = records
 	swi.Add(swarm.DirectInstance(src.run), swarm.WithID("ConnectionEventsSource"))
 
-	ownerDecorated := msgh.QueueFromConfig[[]*connevents.Record](a.cfg, a.ctxInfo.Metrics, "ownerDecoratedConnEvents")
-	swi.Add(connevents.OwnerDecoratorProvider(ctx, a.ctxInfo.K8sInformer, records, ownerDecorated),
-		swarm.WithID("OwnerDecorator"))
-
 	kubeDecorated := msgh.QueueFromConfig[[]*connevents.Record](a.cfg, a.ctxInfo.Metrics, "kubeDecoratedConnEvents")
 	swi.Add(k8s.MetadataDecoratorProvider(ctx, &a.cfg.Attributes.Kubernetes, a.ctxInfo.K8sInformer,
-		connevents.RecordAttrs, ownerDecorated, kubeDecorated), swarm.WithID("K8sMetadataDecorator"))
+		connevents.RecordAttrs, records, kubeDecorated), swarm.WithID("K8sMetadataDecorator"))
 
 	decorated := msgh.QueueFromConfig[[]*connevents.Record](a.cfg, a.ctxInfo.Metrics, "decoratedConnEvents")
 	swi.Add(cidr.DecoratorProvider(a.cfg.NetworkFlows.CIDRs, connevents.RecordAttrs, kubeDecorated, decorated),

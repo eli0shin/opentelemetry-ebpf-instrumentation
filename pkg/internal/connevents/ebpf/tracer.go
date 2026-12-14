@@ -94,6 +94,10 @@ func (t *Tracer) attach() error {
 		return fmt.Errorf("attaching the tcp_sendmsg kprobe: %w", err)
 	}
 
+	// The kernel's default maxactive, max(10, 2 * possible CPUs), on purpose:
+	// a larger one needs tracefs, which some hosts don't mount. A thread blocked
+	// in accept() holds an instance, so a burst beyond it leaves those accepted
+	// sockets without an owner.
 	t.accept, err = kprobe.Attach("inet_csk_accept", t.objects.ObiConneventsKretprobeInetCskAccept, true)
 	if err != nil {
 		return fmt.Errorf("attaching the inet_csk_accept return probe: %w", err)

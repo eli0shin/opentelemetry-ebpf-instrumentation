@@ -130,6 +130,9 @@ type Socket struct {
 	NetNS      uint32
 
 	Owner Owner
+	// OwnerNames names the owner's cgroup. The source sets it before the
+	// Tracker sees the socket.
+	OwnerNames OwnerNames
 
 	// OpenedAt is the handshake's time; zero for a connection open when the
 	// agent started.

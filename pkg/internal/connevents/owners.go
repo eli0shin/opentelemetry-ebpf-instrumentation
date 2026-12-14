@@ -16,9 +16,6 @@ import (
 
 	"go.opentelemetry.io/obi/pkg/internal/helpers/container"
 	"go.opentelemetry.io/obi/pkg/kube"
-	"go.opentelemetry.io/obi/pkg/pipe/msg"
-	"go.opentelemetry.io/obi/pkg/pipe/swarm"
-	"go.opentelemetry.io/obi/pkg/pipe/swarm/swarms"
 )
 
 // ownerCgroupsCacheLen bounds the cgroups whose names are kept. Each running
@@ -42,50 +39,13 @@ type OwnerNames struct {
 	Unit string
 }
 
-// OwnerDecoratorProvider names each record's owner from its cgroup: a pod,
-// through the Kubernetes informer when it is enabled, a systemd unit or an LXC
-// container.
-func OwnerDecoratorProvider(
-	ctx context.Context,
-	k8sInformer *kube.MetadataProvider,
-	input, output *msg.Queue[[]*Record],
-) swarm.InstanceFunc {
-	return func(_ context.Context) (swarm.RunFunc, error) {
-		namer, err := newOwnerNamer("/proc")
-		if err != nil {
-			return nil, err
-		}
-		if k8sInformer.IsKubeEnabled() {
-			store, err := k8sInformer.Get(ctx)
-			if err != nil {
-				return nil, fmt.Errorf("instantiating the owner decorator: %w", err)
-			}
-			namer.pod = func(containerID string) (string, string) {
-				pod := store.PodByContainerID(containerID)
-				if pod == nil {
-					return "", ""
-				}
-				return pod.Meta.Name, pod.Meta.Namespace
-			}
-		}
-
-		in := input.Subscribe(msg.SubscriberName("connevents.OwnerDecorator"))
-		return func(ctx context.Context) {
-			defer output.Close()
-			swarms.ForEachInput(ctx, in, olog().Debug, func(records []*Record) {
-				for _, r := range records {
-					r.OwnerNames = namer.name(r.Owner)
-				}
-				output.Send(records)
-			})
-		}, nil
-	}
-}
-
-// ownerNamer names an owner by the path of its cgroup, read from its process.
+// OwnerNamer names a socket's owner from its cgroup: a pod, through the
+// Kubernetes informer when it is enabled, a systemd unit or an LXC container.
 // It keeps each cgroup's names, so a process that has since exited is named
-// when another record already named its cgroup.
-type ownerNamer struct {
+// when another socket already named its cgroup.
+//
+// OwnerNamer is not safe for concurrent use.
+type OwnerNamer struct {
 	procRoot string
 	cgroups  *simplelru.LRU[uint64, OwnerNames]
 	// pod returns the name and namespace of the pod a container belongs to,
@@ -93,15 +53,45 @@ type ownerNamer struct {
 	pod func(containerID string) (name, namespace string)
 }
 
-func newOwnerNamer(procRoot string) (*ownerNamer, error) {
+// NewOwnerNamer creates an OwnerNamer that reads each process's cgroup from
+// /proc, and names pods through k8sInformer when it is enabled.
+func NewOwnerNamer(ctx context.Context, k8sInformer *kube.MetadataProvider) (*OwnerNamer, error) {
+	n, err := newOwnerNamer("/proc")
+	if err != nil {
+		return nil, err
+	}
+	if !k8sInformer.IsKubeEnabled() {
+		return n, nil
+	}
+
+	store, err := k8sInformer.Get(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("instantiating the owner namer: %w", err)
+	}
+	n.pod = func(containerID string) (string, string) {
+		pod := store.PodByContainerID(containerID)
+		if pod == nil {
+			return "", ""
+		}
+		return pod.Meta.Name, pod.Meta.Namespace
+	}
+	return n, nil
+}
+
+// Name sets s.OwnerNames from the cgroup of s.Owner.
+func (n *OwnerNamer) Name(s *Socket) {
+	s.OwnerNames = n.name(s.Owner)
+}
+
+func newOwnerNamer(procRoot string) (*OwnerNamer, error) {
 	cgroups, err := simplelru.NewLRU[uint64, OwnerNames](ownerCgroupsCacheLen, nil)
 	if err != nil {
 		return nil, fmt.Errorf("instantiating the owner cgroups cache: %w", err)
 	}
-	return &ownerNamer{procRoot: procRoot, cgroups: cgroups}, nil
+	return &OwnerNamer{procRoot: procRoot, cgroups: cgroups}, nil
 }
 
-func (n *ownerNamer) name(o Owner) OwnerNames {
+func (n *OwnerNamer) name(o Owner) OwnerNames {
 	if o.PID == 0 || o.CgroupID == 0 {
 		return OwnerNames{}
 	}
@@ -126,7 +116,7 @@ func (n *ownerNamer) name(o Owner) OwnerNames {
 
 // cgroupPath reads the cgroup v2 path of a process. The path is relative to
 // the reader's cgroup namespace, so in a container it can start with "/..".
-func (n *ownerNamer) cgroupPath(pid uint32) (string, error) {
+func (n *OwnerNamer) cgroupPath(pid uint32) (string, error) {
 	f, err := os.Open(n.procRoot + "/" + strconv.FormatUint(uint64(pid), 10) + "/cgroup")
 	if err != nil {
 		return "", err

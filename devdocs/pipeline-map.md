@@ -123,19 +123,18 @@ interval it reads the open connections with the eBPF storage iterator, and it ta
 connection and failed connect attempt from the ring buffer. The same ring buffer carries each
 client socket's first send when it is a TLS ClientHello, whose server name the tracker adds to that
 connection's records. It sends opened, checkpoint, closed, summary and failed records, which leave
-as logs through the OBI Collector receiver. The owner decorator names the pod, systemd unit or LXC
-container that owns each reporting socket, from the cgroup of the process that opened or accepted
-it.
+as logs through the OBI Collector receiver. Before the tracker sees a socket, the source names the
+pod, systemd unit or LXC container that owns it, from the cgroup of the process that opened or
+accepted it, so summaries fold by owner.
 
 ```mermaid
 flowchart TD
     classDef optional stroke-dasharray: 3 3;
     IT(eBPF<br/>Storage Iterator) --> SRC
     RT(eBPF<br/>Ringbuf of closes,<br/>failed connects<br/>and ClientHellos) --> SRC
-    SRC(Connection events<br/>source) --> OWN
-    OWN(Owner<br/>decorator) --> K8S
+    SRC(Connection events<br/>source) --> K8S
     KIN(Kube informer):::optional --> KSTORE
-    KSTORE(Kube Store):::optional --> OWN
+    KSTORE(Kube Store):::optional --> SRC
     KSTORE --> K8S
     K8S(Kubernetes<br/>decorator):::optional --> CIDRS
     CIDRS(CIDRs<br/>redecorator):::optional --> LOGS(OpenTelemetry<br/>logs<br/>export):::optional
