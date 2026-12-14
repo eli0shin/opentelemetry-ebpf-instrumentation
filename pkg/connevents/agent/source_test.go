@@ -39,15 +39,15 @@ func testSocket(id uint64) connevents.Socket {
 	}
 }
 
-func closed(s connevents.Socket) connevents.Socket {
+func closed(s connevents.Socket) connevents.Event {
 	s.ClosedAt = time.Now()
 	s.CloseReason = connevents.CloseReasonNormal
-	return s
+	return connevents.Event{Closed: &s}
 }
 
-func startSource(t *testing.T, checkpoint func() ([]connevents.Socket, error)) (chan<- connevents.Socket, <-chan []*connevents.Record) {
+func startSource(t *testing.T, checkpoint func() ([]connevents.Socket, error)) (chan<- connevents.Event, <-chan []*connevents.Record) {
 	t.Helper()
-	closes := make(chan connevents.Socket)
+	events := make(chan connevents.Event)
 	out := msg.NewQueue[[]*connevents.Record](msg.ChannelBufferLen(10))
 	records := out.Subscribe()
 
@@ -56,7 +56,7 @@ func startSource(t *testing.T, checkpoint func() ([]connevents.Socket, error)) (
 		interval:   testInterval,
 		tracker:    connevents.NewTracker(time.Now(), testInterval, 5*testInterval),
 		checkpoint: checkpoint,
-		closes:     closes,
+		events:     events,
 		out:        out,
 	}
 	done := make(chan struct{})
@@ -68,18 +68,18 @@ func startSource(t *testing.T, checkpoint func() ([]connevents.Socket, error)) (
 		cancel()
 		testutil.ReadChannel(t, done, testTimeout)
 	})
-	return closes, records
+	return events, records
 }
 
 func TestSourceOpensConnectionsAtStartupAndClosesThem(t *testing.T) {
 	alive := []connevents.Socket{testSocket(1)}
-	closes, records := startSource(t, func() ([]connevents.Socket, error) { return alive, nil })
+	events, records := startSource(t, func() ([]connevents.Socket, error) { return alive, nil })
 
 	opened := testutil.ReadChannel(t, records, testTimeout)
 	require.Len(t, opened, 1)
 	assert.Equal(t, connevents.EventOpened, opened[0].Event)
 
-	closes <- closed(testSocket(1))
+	events <- closed(testSocket(1))
 
 	for {
 		batch := testutil.ReadChannel(t, records, testTimeout)
@@ -93,10 +93,10 @@ func TestSourceOpensConnectionsAtStartupAndClosesThem(t *testing.T) {
 }
 
 func TestSourceSendsFoldedConnectionsAtTheNextCheckpoint(t *testing.T) {
-	closes, records := startSource(t, func() ([]connevents.Socket, error) { return nil, nil })
+	events, records := startSource(t, func() ([]connevents.Socket, error) { return nil, nil })
 
-	closes <- closed(testSocket(1))
-	closes <- closed(testSocket(2))
+	events <- closed(testSocket(1))
+	events <- closed(testSocket(2))
 
 	summary := testutil.ReadChannel(t, records, testTimeout)
 	require.Len(t, summary, 1)

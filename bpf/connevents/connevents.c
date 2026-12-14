@@ -6,17 +6,23 @@
 // Connection events: per-socket storage for every TCP connection the agent
 // reports, filled at the handshake or by a startup walk over the sockets that
 // were already open, read at each checkpoint by an iterator over the storage,
-// and reported once more when the socket closes.
+// and reported once more when the socket closes. A client socket's first send
+// is reported too when it is a TLS ClientHello, for its server name.
 
 #include <bpfcore/vmlinux.h>
 #include <bpfcore/bpf_helpers.h>
 #include <bpfcore/bpf_core_read.h>
 #include <bpfcore/bpf_endian.h>
+#include <bpfcore/bpf_tracing.h>
 
+#include <common/algorithm.h>
 #include <common/connection_info.h>
+#include <common/iov_iter.h>
 #include <common/pin_internal.h>
 #include <common/protocol_defs.h>
+#include <common/scratch_mem.h>
 #include <common/sockaddr.h>
+#include <common/tls_record.h>
 
 #include <connevents/types.h>
 
@@ -44,6 +50,9 @@ char __license[] SEC("license") = "Dual MIT/GPL";
 
 // Force these into the ELF so bpf2go generates their Go types and constants
 const conn_record_t *unused_conn_record __attribute__((unused));
+const conn_closed_event_t *unused_conn_closed_event __attribute__((unused));
+const conn_client_hello_event_t *unused_conn_client_hello_event __attribute__((unused));
+const enum conn_event_type *unused_conn_event_type __attribute__((unused));
 const enum conn_role *unused_conn_role __attribute__((unused));
 const enum conn_role_source *unused_conn_role_source __attribute__((unused));
 const enum conn_close_reason *unused_conn_close_reason __attribute__((unused));
@@ -61,7 +70,25 @@ struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
     __uint(max_entries, 1 << 20);
     __uint(pinning, OBI_PIN_INTERNAL);
-} conn_closes SEC(".maps");
+} conn_events SEC(".maps");
+
+// Client sockets that haven't sent yet, keyed by the struct sock pointer, with
+// their socket cookie. A kprobe can't read socket storage, so the send kprobe
+// finds them here.
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, u64);
+    __type(value, u64);
+    __uint(max_entries, 8192);
+    __uint(pinning, OBI_PIN_INTERNAL);
+} first_sends SEC(".maps");
+
+// Sized like generictracer's iovec_mem: read_iovec_ctx is verified for writes
+// up to twice its clamp past the buffer's start.
+SCRATCH_MEM_SIZED(first_send, k_iovec_max_len * 2)
+
+// The ClientHello handshake message type, RFC 8446 section 4.
+enum { k_tls_handshake_client_hello = 0x01 };
 
 static const u8 ipv6_loopback[IP_V6_ADDR_LEN] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
 
@@ -207,6 +234,12 @@ static __always_inline void track_handshake(struct sock *sk, const u8 role) {
     st->opened_ns = bpf_ktime_get_ns();
     st->role = role;
     st->role_source = conn_role_source_handshake;
+
+    if (role == conn_role_client) {
+        const u64 key = (u64)sk;
+        const u64 cookie = bpf_get_socket_cookie(sk);
+        bpf_map_update_elem(&first_sends, &key, &cookie, BPF_ANY);
+    }
 }
 
 static __always_inline void report_close(struct sock *sk, const int oldstate) {
@@ -215,16 +248,20 @@ static __always_inline void report_close(struct sock *sk, const int oldstate) {
         return;
     }
 
-    conn_record_t *const rec = bpf_ringbuf_reserve(&conn_closes, sizeof(*rec), 0);
-    if (rec) {
-        __builtin_memset(rec, 0, sizeof(*rec));
-        fill_record(rec, sk, st, oldstate);
-        rec->closed_ns = bpf_ktime_get_ns();
-        rec->close_reason = close_reason(sk);
-        bpf_ringbuf_submit(rec, 0);
+    conn_closed_event_t *const ev = bpf_ringbuf_reserve(&conn_events, sizeof(*ev), 0);
+    if (ev) {
+        __builtin_memset(ev, 0, sizeof(*ev));
+        ev->type = conn_event_closed;
+        fill_record(&ev->rec, sk, st, oldstate);
+        ev->rec.closed_ns = bpf_ktime_get_ns();
+        ev->rec.close_reason = close_reason(sk);
+        bpf_ringbuf_submit(ev, 0);
     }
 
     bpf_sk_storage_delete(&conn_states, sk);
+
+    const u64 key = (u64)sk;
+    bpf_map_delete_elem(&first_sends, &key);
 }
 
 // A connect attempt that closed before it established. As in statsolly, a
@@ -239,17 +276,18 @@ static __always_inline void report_failure(struct sock *sk, const u8 role) {
         return;
     }
 
-    conn_record_t *const rec = bpf_ringbuf_reserve(&conn_closes, sizeof(*rec), 0);
-    if (!rec) {
+    conn_closed_event_t *const ev = bpf_ringbuf_reserve(&conn_events, sizeof(*ev), 0);
+    if (!ev) {
         return;
     }
 
-    __builtin_memset(rec, 0, sizeof(*rec));
-    rec->conn = conn;
-    rec->netns = sock_netns(sk);
-    rec->role = role;
-    rec->failure_reason = failure_reason(sk);
-    bpf_ringbuf_submit(rec, 0);
+    __builtin_memset(ev, 0, sizeof(*ev));
+    ev->type = conn_event_closed;
+    ev->rec.conn = conn;
+    ev->rec.netns = sock_netns(sk);
+    ev->rec.role = role;
+    ev->rec.failure_reason = failure_reason(sk);
+    bpf_ringbuf_submit(ev, 0);
 }
 
 // A BTF tracepoint, which needs no tracefs, so it attaches where tracefs isn't
@@ -277,6 +315,62 @@ int obi_connevents_tp_inet_sock_set_state(const u64 *ctx) {
         report_close(sk, oldstate);
     }
 
+    return 0;
+}
+
+static __always_inline bool is_client_hello(const unsigned char *data, const u32 len) {
+    return len > k_tls_hdr_len && data[0] == k_tls_ct_handshake && data[1] == k_tls_version_major &&
+           data[k_tls_hdr_len] == k_tls_handshake_client_hello;
+}
+
+static __always_inline void
+report_client_hello(const u64 id, struct msghdr *msg, const size_t size) {
+    unsigned char *const buf = first_send_mem();
+    if (!buf) {
+        return;
+    }
+
+    iovec_iter_ctx iter;
+    get_iovec_ctx(&iter, (struct iov_iter___dummy *)&msg->msg_iter);
+    u32 len = (u32)read_iovec_ctx(&iter, buf, min_u64(size, k_client_hello_capture_len));
+    if (!is_client_hello(buf, len)) {
+        return;
+    }
+
+    conn_client_hello_event_t *const ev = bpf_ringbuf_reserve(&conn_events, sizeof(*ev), 0);
+    if (!ev) {
+        return;
+    }
+
+    __builtin_memset(ev, 0, sizeof(*ev) - sizeof(ev->data));
+    ev->type = conn_event_client_hello;
+    ev->id = id;
+    bpf_clamp_umax(len, k_client_hello_capture_len);
+    ev->len = (u16)len;
+    bpf_probe_read_kernel(ev->data, len, buf);
+    bpf_ringbuf_submit(ev, 0);
+}
+
+// The first send of each client socket the handshake handler recorded. Only
+// the probe that deletes the socket's entry reports, so a socket reports once.
+SEC("kprobe/tcp_sendmsg")
+int BPF_KPROBE(obi_connevents_kprobe_tcp_sendmsg,
+               struct sock *sk,
+               struct msghdr *msg,
+               size_t size) {
+    (void)ctx;
+    const u64 key = (u64)sk;
+    const u64 *const cookie = bpf_map_lookup_elem(&first_sends, &key);
+    if (!cookie) {
+        return 0;
+    }
+
+    const u64 id = *cookie;
+    if (bpf_map_delete_elem(&first_sends, &key) != 0) {
+        return 0;
+    }
+
+    report_client_hello(id, msg, size);
     return 0;
 }
 

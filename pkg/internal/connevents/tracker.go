@@ -33,6 +33,17 @@ type Tracker struct {
 	conns     map[uint64]*tracked
 	summaries map[groupKey]*Record
 	failures  map[failureKey]*Record
+
+	// serverNames holds client connections' TLS server names, from their
+	// ClientHello until they close. A name can come before the checkpoint that
+	// first sees its connection.
+	serverNames map[uint64]serverName
+}
+
+type serverName struct {
+	name string
+	// the tick the name came in, to forget it if its connection never shows
+	tick uint64
 }
 
 type tracked struct {
@@ -45,12 +56,14 @@ type tracked struct {
 }
 
 // groupKey is what summaries and failures fold connections by: their ends
-// without the client's ephemeral port, which is what folds repeats.
+// without the client's ephemeral port, which is what folds repeats, and for
+// summaries the TLS server name.
 type groupKey struct {
 	role       Role
 	client     pipe.IPAddr
 	server     pipe.IPAddr
 	serverPort uint16
+	serverName string
 }
 
 type failureKey struct {
@@ -65,9 +78,10 @@ func groupOf(s *Socket) groupKey {
 
 func (k groupKey) record(event EventName) *Record {
 	return &Record{
-		Event: event,
-		Role:  k.role,
-		Attrs: pipe.CommonAttrs{SrcAddr: k.client, DstAddr: k.server, DstPort: k.serverPort},
+		Event:      event,
+		Role:       k.role,
+		ServerName: k.serverName,
+		Attrs:      pipe.CommonAttrs{SrcAddr: k.client, DstAddr: k.server, DstPort: k.serverPort},
 	}
 }
 
@@ -81,6 +95,7 @@ func NewTracker(startedAt time.Time, interval, heartbeat time.Duration) *Tracker
 		conns:          map[uint64]*tracked{},
 		summaries:      map[groupKey]*Record{},
 		failures:       map[failureKey]*Record{},
+		serverNames:    map[uint64]serverName{},
 	}
 }
 
@@ -104,7 +119,23 @@ func (t *Tracker) Tick(now time.Time, sockets []Socket) []*Record {
 		}
 	}
 
+	for id, n := range t.serverNames {
+		if _, ok := t.conns[id]; !ok && t.tick-n.tick >= forgetAfterTicks {
+			delete(t.serverNames, id)
+		}
+	}
+
 	return records
+}
+
+// ClientHello takes a client socket's first send, which was a TLS ClientHello,
+// and names the connection's records after the server name it asks for.
+func (t *Tracker) ClientHello(h *ClientHello) {
+	name, ok := ServerNameFromClientHello(h.Data)
+	if !ok {
+		return
+	}
+	t.serverNames[h.ID] = serverName{name: name, tick: t.tick}
 }
 
 func (t *Tracker) checkpoint(now time.Time, s *Socket) *Record {
@@ -154,6 +185,8 @@ func (t *Tracker) Close(s *Socket) *Record {
 		return nil
 	}
 
+	defer delete(t.serverNames, s.ID)
+
 	c, ok := t.conns[s.ID]
 	if !ok {
 		t.fold(s)
@@ -173,6 +206,7 @@ func (t *Tracker) individual(event EventName, now time.Time, s *Socket, last *tr
 		Time:       now,
 		Attrs:      socketAttrs(s),
 		Role:       s.Role,
+		ServerName: t.serverNames[s.ID].name,
 		ID:         s.ID,
 		RoleSource: s.RoleSource,
 		NetNS:      s.NetNS,
@@ -190,6 +224,7 @@ func (t *Tracker) individual(event EventName, now time.Time, s *Socket, last *tr
 
 func (t *Tracker) fold(s *Socket) {
 	key := groupOf(s)
+	key.serverName = t.serverNames[s.ID].name
 	r, ok := t.summaries[key]
 	if !ok {
 		r = key.record(EventSummary)

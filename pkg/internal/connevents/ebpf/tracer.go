@@ -8,6 +8,7 @@
 package ebpf // import "go.opentelemetry.io/obi/pkg/internal/connevents/ebpf"
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -23,13 +24,18 @@ import (
 	"go.opentelemetry.io/obi/pkg/ebpf/timing"
 	"go.opentelemetry.io/obi/pkg/internal/connevents"
 	ebpfconvenience "go.opentelemetry.io/obi/pkg/internal/ebpf/convenience"
+	"go.opentelemetry.io/obi/pkg/internal/ebpf/kprobe"
 	"go.opentelemetry.io/obi/pkg/internal/pipe"
 )
 
 // $BPF_CLANG and $BPF_CFLAGS are set by the Makefile.
-//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -type conn_record_t -type conn_role -type conn_role_source -type conn_close_reason -type conn_failure_reason -target $BPF_TARGETS Bpf ../../../../bpf/connevents/connevents.c -- -I../../../../bpf
+//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -type conn_record_t -type conn_closed_event_t -type conn_client_hello_event_t -type conn_event_type -type conn_role -type conn_role_source -type conn_close_reason -type conn_failure_reason -target $BPF_TARGETS Bpf ../../../../bpf/connevents/connevents.c -- -I../../../../bpf
 
-const recordSize = int(unsafe.Sizeof(BpfConnRecordT{}))
+const (
+	recordSize      = int(unsafe.Sizeof(BpfConnRecordT{}))
+	closedSize      = int(unsafe.Sizeof(BpfConnClosedEventT{}))
+	clientHelloSize = int(unsafe.Sizeof(BpfConnClientHelloEventT{}))
+)
 
 func tlog() *slog.Logger {
 	return slog.With("component", "connevents.Tracer")
@@ -40,6 +46,7 @@ type Tracer struct {
 	log        *slog.Logger
 	objects    BpfObjects
 	tracepoint link.Link
+	sendmsg    io.Closer
 	checkpoint *link.Iter
 }
 
@@ -78,6 +85,11 @@ func (t *Tracer) attach() error {
 	t.tracepoint, err = link.AttachTracing(link.TracingOptions{Program: t.objects.ObiConneventsTpInetSockSetState})
 	if err != nil {
 		return fmt.Errorf("attaching the inet_sock_set_state tracepoint: %w", err)
+	}
+
+	t.sendmsg, err = kprobe.Attach("tcp_sendmsg", t.objects.ObiConneventsKprobeTcpSendmsg, false)
+	if err != nil {
+		return fmt.Errorf("attaching the tcp_sendmsg kprobe: %w", err)
 	}
 
 	// Listener passes before established passes: the established passes take
@@ -129,9 +141,10 @@ func readIter(it *link.Iter) ([]byte, error) {
 	return out, nil
 }
 
-// ClosesMap is the ring buffer of closed connections.
-func (t *Tracer) ClosesMap() *ebpf.Map {
-	return t.objects.ConnCloses
+// EventsMap is the ring buffer of closed connections and of client sockets'
+// ClientHellos.
+func (t *Tracer) EventsMap() *ebpf.Map {
+	return t.objects.ConnEvents
 }
 
 // Checkpoint returns every connection the agent tracks, with its current byte
@@ -147,11 +160,7 @@ func (t *Tracer) Checkpoint() ([]connevents.Socket, error) {
 
 	sockets := make([]connevents.Socket, 0, len(out)/recordSize)
 	for off := 0; off < len(out); off += recordSize {
-		s, err := ParseRecord(out[off : off+recordSize])
-		if err != nil {
-			return nil, err
-		}
-		sockets = append(sockets, s)
+		sockets = append(sockets, parseRecord((*BpfConnRecordT)(unsafe.Pointer(&out[off]))))
 	}
 	return sockets, nil
 }
@@ -162,6 +171,9 @@ func (t *Tracer) Close() error {
 	if t.checkpoint != nil {
 		errs = append(errs, t.checkpoint.Close())
 	}
+	if t.sendmsg != nil {
+		errs = append(errs, t.sendmsg.Close())
+	}
 	if t.tracepoint != nil {
 		errs = append(errs, t.tracepoint.Close())
 	}
@@ -169,14 +181,38 @@ func (t *Tracer) Close() error {
 	return errors.Join(errs...)
 }
 
-// ParseRecord reads one conn_record_t, as the checkpoint iterator writes it
-// and the close handler sends it.
-func ParseRecord(raw []byte) (connevents.Socket, error) {
-	if len(raw) < recordSize {
-		return connevents.Socket{}, fmt.Errorf("connection record is %d bytes, want %d", len(raw), recordSize)
+// ParseEvent reads one sample of the events ring buffer.
+func ParseEvent(raw []byte) (connevents.Event, error) {
+	if len(raw) == 0 {
+		return connevents.Event{}, errors.New("empty connection event")
 	}
-	rec := (*BpfConnRecordT)(unsafe.Pointer(unsafe.SliceData(raw)))
 
+	switch BpfConnEventType(raw[0]) {
+	case BpfConnEventTypeConnEventClosed:
+		if len(raw) < closedSize {
+			return connevents.Event{}, fmt.Errorf("closed connection event is %d bytes, want %d", len(raw), closedSize)
+		}
+		ev := (*BpfConnClosedEventT)(unsafe.Pointer(unsafe.SliceData(raw)))
+		s := parseRecord(&ev.Rec)
+		return connevents.Event{Closed: &s}, nil
+	case BpfConnEventTypeConnEventClientHello:
+		if len(raw) < clientHelloSize {
+			return connevents.Event{}, fmt.Errorf("client hello event is %d bytes, want %d", len(raw), clientHelloSize)
+		}
+		ev := (*BpfConnClientHelloEventT)(unsafe.Pointer(unsafe.SliceData(raw)))
+		n := min(int(ev.Len), len(ev.Data))
+		return connevents.Event{ClientHello: &connevents.ClientHello{
+			ID:   ev.Id,
+			Data: bytes.Clone(ev.Data[:n]),
+		}}, nil
+	default:
+		return connevents.Event{}, fmt.Errorf("unknown connection event type %d", raw[0])
+	}
+}
+
+// parseRecord reads one conn_record_t, as the checkpoint iterator writes it
+// and the close handler sends it.
+func parseRecord(rec *BpfConnRecordT) connevents.Socket {
 	s := connevents.Socket{
 		ID:            rec.Id,
 		Role:          role(rec.Role),
@@ -197,7 +233,7 @@ func ParseRecord(raw []byte) (connevents.Socket, error) {
 	if rec.ClosedNs != 0 {
 		s.ClosedAt = timing.KernelTime(rec.ClosedNs)
 	}
-	return s, nil
+	return s
 }
 
 func role(r uint8) connevents.Role {

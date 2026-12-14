@@ -367,3 +367,68 @@ func TestFailedAttemptsGroupTheTwoRolesApart(t *testing.T) {
 		assert.Equal(t, uint16(443), r.Attrs.DstPort)
 	}
 }
+
+func hello(t *testing.T, id uint64, serverName string) *ClientHello {
+	t.Helper()
+	return &ClientHello{ID: id, Data: clientHello(t, serverName)}
+}
+
+func TestClientHelloNamesTheConnectionsRecords(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	tr.ClientHello(hello(t, 1, "grafana.home.arpa"))
+
+	opened := tr.Tick(tickAt(1), []Socket{clientSocket(1, 100, 200)})
+	checkpoint := tr.Tick(tickAt(2), []Socket{clientSocket(1, 150, 250)})
+	closed := tr.Close(closedAt(clientSocket(1, 150, 250), tickAt(2).Add(time.Second), CloseReasonNormal))
+
+	require.Len(t, opened, 1)
+	require.Len(t, checkpoint, 1)
+	require.NotNil(t, closed)
+	for _, r := range []*Record{opened[0], checkpoint[0], closed} {
+		assert.Equal(t, "grafana.home.arpa", r.ServerName, r.Event)
+	}
+	assert.Empty(t, tr.serverNames, "the name goes with its connection")
+}
+
+func TestClientHelloNamesTheSummaryOfShortConnections(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+
+	for id, name := range map[uint64]string{1: "a.example", 2: "a.example", 3: "b.example"} {
+		s := clientSocket(id, 10, 20)
+		s.LocalPort += uint16(id)
+		tr.ClientHello(hello(t, id, name))
+		assert.Nil(t, tr.Close(closedAt(s, start.Add(20*time.Second), CloseReasonNormal)))
+	}
+	tr.Close(closedAt(clientSocket(4, 10, 20), start.Add(20*time.Second), CloseReasonNormal))
+
+	records := tr.Tick(tickAt(1), nil)
+
+	counts := map[string]uint64{}
+	for _, r := range records {
+		counts[r.ServerName] += r.Count
+	}
+	assert.Equal(t, map[string]uint64{"a.example": 2, "b.example": 1, "": 1}, counts,
+		"connections to one address group apart by server name")
+	assert.Empty(t, tr.serverNames)
+}
+
+func TestFirstSendThatIsNoClientHelloNamesNothing(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	tr.ClientHello(&ClientHello{ID: 1, Data: []byte("GET / HTTP/1.1\r\n\r\n")})
+
+	records := tr.Tick(tickAt(1), []Socket{clientSocket(1, 100, 200)})
+
+	require.Len(t, records, 1)
+	assert.Empty(t, records[0].ServerName)
+}
+
+func TestServerNameOfAConnectionNeverSeenIsForgotten(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	tr.ClientHello(hello(t, 1, "grafana.home.arpa"))
+
+	tr.Tick(tickAt(1), nil)
+	assert.Len(t, tr.serverNames, 1, "its close can still come")
+
+	tr.Tick(tickAt(2), nil)
+	assert.Empty(t, tr.serverNames)
+}

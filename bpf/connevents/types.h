@@ -40,6 +40,17 @@ enum conn_failure_reason : u8 {
     conn_failure_reason_other = 6,
 };
 
+// The kinds of sample in the events ring buffer. One ring buffer keeps a
+// connection's ClientHello ahead of its close.
+enum conn_event_type : u8 {
+    conn_event_closed = 1,
+    conn_event_client_hello = 2,
+};
+
+// How much of a client's first send is captured. The server name sits near the
+// start of a ClientHello.
+enum { k_client_hello_capture_len = 512 };
+
 // The process holding the socket. Only the startup walk records it.
 typedef struct conn_owner {
     u64 cgroup_id;
@@ -76,3 +87,20 @@ typedef struct conn_record {
     u8 failure_reason; // enum conn_failure_reason, 0 unless the connect attempt failed
     u8 _pad[4];
 } conn_record_t;
+
+// A connection that closed, or a connect attempt that failed, as the
+// tracepoint sends it.
+typedef struct conn_closed_event {
+    u8 type; // conn_event_closed
+    u8 _pad[7];
+    conn_record_t rec;
+} conn_closed_event_t;
+
+// The start of a client socket's first send, when it is a TLS ClientHello.
+typedef struct conn_client_hello_event {
+    u8 type; // conn_event_client_hello
+    u8 _pad[5];
+    u16 len; // the bytes of data captured
+    u64 id;  // the socket cookie
+    unsigned char data[k_client_hello_capture_len];
+} conn_client_hello_event_t;

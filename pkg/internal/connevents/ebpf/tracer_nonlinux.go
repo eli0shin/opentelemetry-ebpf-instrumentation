@@ -20,10 +20,10 @@ func NewTracer(_ *config.EBPFTracer) (*Tracer, error) {
 	return nil, errors.New("connection events are only supported on Linux")
 }
 
-func (t *Tracer) ClosesMap() *ebpf.Map { return nil }
+func (t *Tracer) EventsMap() *ebpf.Map { return nil }
 
 func (t *Tracer) Checkpoint() ([]connevents.Socket, error) { return nil, nil }
 
 func (t *Tracer) Close() error { return nil }
 
-func ParseRecord(_ []byte) (connevents.Socket, error) { return connevents.Socket{}, nil }
+func ParseEvent(_ []byte) (connevents.Event, error) { return connevents.Event{}, nil }

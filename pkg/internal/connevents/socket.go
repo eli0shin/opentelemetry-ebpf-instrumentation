@@ -134,6 +134,21 @@ type Socket struct {
 	BytesReceived uint64
 }
 
+// ClientHello is the start of a client socket's first send, which was a TLS
+// ClientHello.
+type ClientHello struct {
+	// ID is the client socket's Socket.ID.
+	ID   uint64
+	Data []byte
+}
+
+// Event is what the kernel reports about a socket between checkpoints, in the
+// order it happened. Exactly one field is set.
+type Event struct {
+	Closed      *Socket
+	ClientHello *ClientHello
+}
+
 func (s *Socket) clientServer() (client, server pipe.IPAddr, clientPort, serverPort uint16) {
 	if s.Role == RoleServer {
 		return s.RemoteAddr, s.LocalAddr, s.RemotePort, s.LocalPort

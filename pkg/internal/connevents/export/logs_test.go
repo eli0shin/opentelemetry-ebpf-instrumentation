@@ -177,3 +177,16 @@ func TestFailedRecordHasACountAndReasonButNoBytes(t *testing.T) {
 		"connection.failure.reason": "refused",
 	}, lr.Attributes().AsRaw())
 }
+
+func TestRecordCarriesTheTLSServerName(t *testing.T) {
+	lr := onlyRecord(t, Logs([]*connevents.Record{{
+		Event:      connevents.EventSummary,
+		Time:       at,
+		Attrs:      ends("10.0.0.1", "10.0.0.2", 0, 8443),
+		Role:       connevents.RoleClient,
+		ServerName: "grafana.home.arpa",
+		Count:      1,
+	}}))
+
+	assert.Equal(t, "grafana.home.arpa", lr.Attributes().AsRaw()["tls.client.server_name"])
+}
