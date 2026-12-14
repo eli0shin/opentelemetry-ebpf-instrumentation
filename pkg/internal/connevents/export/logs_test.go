@@ -185,6 +185,7 @@ func TestSummaryRecordHasNoClientPortNorID(t *testing.T) {
 		"tcp.rtt.min":                   0.001,
 		"tcp.rtt.max":                   0.003,
 		"tcp.rtt.sum":                   0.004,
+		"tcp.rtt.count":                 int64(2),
 	}, lr.Attributes().AsRaw())
 }
 
@@ -372,9 +373,12 @@ func TestListenerHeartbeatRecord(t *testing.T) {
 	assert.Equal(t, true, m["listener.heartbeat"])
 }
 
-func TestSummaryRTTsComeFromTheFoldedConnectionsWithASample(t *testing.T) {
+// summaryOf folds a short connection per RTT, all in one group, and returns
+// the summary's attributes.
+func summaryOf(t *testing.T, rtts ...time.Duration) map[string]any {
+	t.Helper()
 	tr := connevents.NewTracker(at, time.Minute, 5*time.Minute)
-	for id, rtt := range []time.Duration{0, 4 * time.Millisecond, 2 * time.Millisecond} {
+	for id, rtt := range rtts {
 		tr.Close(&connevents.Socket{
 			ID:          uint64(id + 1),
 			Role:        connevents.RoleClient,
@@ -390,10 +394,21 @@ func TestSummaryRTTsComeFromTheFoldedConnectionsWithASample(t *testing.T) {
 		})
 	}
 
-	m := onlyRecord(t, Logs(tr.Tick(at.Add(time.Minute), nil))).Attributes().AsRaw()
+	return onlyRecord(t, Logs(tr.Tick(at.Add(time.Minute), nil))).Attributes().AsRaw()
+}
+
+func TestSummaryRTTsComeFromTheFoldedConnectionsWithASample(t *testing.T) {
+	m := summaryOf(t, 0, 4*time.Millisecond, 2*time.Millisecond)
 
 	assert.Equal(t, int64(3), m["connection.count"])
+	assert.Equal(t, int64(2), m["tcp.rtt.count"], "the connections with an RTT sample")
 	assert.InDelta(t, 0.002, m["tcp.rtt.min"], 1e-9, "not the 0 of the connection with no sample")
 	assert.InDelta(t, 0.004, m["tcp.rtt.max"], 1e-9)
 	assert.InDelta(t, 0.006, m["tcp.rtt.sum"], 1e-9)
+
+	unsampled := summaryOf(t, 0, 0)
+	assert.Equal(t, int64(2), unsampled["connection.count"])
+	for _, name := range []string{"tcp.rtt.count", "tcp.rtt.min", "tcp.rtt.max", "tcp.rtt.sum"} {
+		assert.NotContains(t, unsampled, name, "no connection had an RTT sample")
+	}
 }
