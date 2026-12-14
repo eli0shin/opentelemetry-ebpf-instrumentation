@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"go.opentelemetry.io/obi/pkg/cloud"
+	connagent "go.opentelemetry.io/obi/pkg/connevents/agent"
 	"go.opentelemetry.io/obi/pkg/docker"
 	"go.opentelemetry.io/obi/pkg/export/attributes"
 	"go.opentelemetry.io/obi/pkg/export/connector"
@@ -95,6 +96,7 @@ func runWithContextInfo(
 	app := cfg.Enabled(obi.FeatureAppO11y) || ctxInfo.DynamicSelector != nil
 	net := cfg.Enabled(obi.FeatureNetO11y) || ctxInfo.DynamicSelector != nil
 	stats := cfg.Enabled(obi.FeatureStatsO11y) || ctxInfo.DynamicSelector != nil
+	connEvents := cfg.Enabled(obi.FeatureConnectionEvents)
 
 	// if one of nodes fail, the other should stop
 	g, ctx := errgroup.WithContext(ctx)
@@ -123,6 +125,15 @@ func runWithContextInfo(
 		g.Go(func() error {
 			if err := setupStatsO11y(ctx, ctxInfo, cfg); err != nil {
 				return fmt.Errorf("setupStatsO11y: %w", err)
+			}
+			return nil
+		})
+	}
+
+	if connEvents {
+		g.Go(func() error {
+			if err := connagent.ConnectionEventsAgent(ctxInfo, cfg).Run(ctx); err != nil {
+				return fmt.Errorf("connection events: %w", err)
 			}
 			return nil
 		})

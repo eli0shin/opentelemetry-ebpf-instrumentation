@@ -8,6 +8,7 @@ package collector
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -71,6 +72,22 @@ func TestReceiverConfigUnmarshalLegacy(t *testing.T) {
 	require.NoError(t, cfg.Validate())
 	require.Equal(t, []int{8080}, cfg.runtime.Port.AllValues())
 	require.False(t, cfg.v2)
+}
+
+func TestReceiverConfigUnmarshalLegacyConnectionEvents(t *testing.T) {
+	cfg := newTestReceiverConfig(t)
+	component := confmap.NewFromStringMap(map[string]any{
+		"connection_events": map[string]any{
+			"enable":              true,
+			"checkpoint_interval": "30s",
+		},
+	})
+
+	require.NoError(t, component.Unmarshal(cfg))
+	require.NoError(t, cfg.Validate())
+	require.True(t, cfg.runtime.ConnectionEvents.Enable)
+	require.Equal(t, 30*time.Second, cfg.runtime.ConnectionEvents.CheckpointInterval)
+	require.NotNil(t, cfg.runtime.ConnectionEvents.LogsExport)
 }
 
 func TestReceiverConfigRejectsStandaloneSections(t *testing.T) {

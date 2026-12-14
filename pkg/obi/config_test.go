@@ -5,6 +5,7 @@ package obi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
+
+	"go.opentelemetry.io/collector/pdata/plog"
 
 	"go.opentelemetry.io/obi/pkg/appolly/services"
 	"go.opentelemetry.io/obi/pkg/config"
@@ -264,8 +267,9 @@ discovery:
 			BPFFSPath:      "/sys/fs/bpf/",
 			InstrumentCuda: config.CudaModeAuto,
 		},
-		NetworkFlows: nc,
-		Stats:        sc,
+		NetworkFlows:     nc,
+		Stats:            sc,
+		ConnectionEvents: DefaultConnectionEventsConfig,
 		Metrics: perapp.GlobalMetricsConfig{
 			// after normalization, network feature is added from network > enable: true
 			Features: export.FeatureApplicationRED | export.FeatureApplicationSizes | export.FeatureNetwork,
@@ -1151,8 +1155,57 @@ func TestConfigValidateForReceiverUsesHostMetricsForStats(t *testing.T) {
 	cfg := loadConfig(t, envMap{})
 	cfg.Metrics.Features = export.FeatureStats
 
-	require.ErrorContains(t, cfg.Validate(), "at least one of 'network', 'application' or 'stats'")
+	require.ErrorContains(t, cfg.Validate(), "at least one of 'network', 'application', 'stats' or 'connection_events'")
 	require.NoError(t, cfg.ValidateForReceiver())
+}
+
+func TestConfigValidate_ConnectionEvents(t *testing.T) {
+	t.Run("enabled from the environment with its defaults", func(t *testing.T) {
+		cfg := loadConfig(t, envMap{
+			"OTEL_EBPF_CONNECTION_EVENTS_ENABLE":       "true",
+			"OTEL_EBPF_CONNECTION_EVENTS_PRINT_EVENTS": "true",
+		})
+		assert.True(t, cfg.Enabled(FeatureConnectionEvents))
+		assert.Equal(t, time.Minute, cfg.ConnectionEvents.CheckpointInterval)
+		assert.Equal(t, 5*time.Minute, cfg.ConnectionEvents.IdleHeartbeat)
+		require.NoError(t, cfg.Validate())
+	})
+
+	t.Run("is a feature on its own in the receiver", func(t *testing.T) {
+		cfg := loadConfig(t, envMap{})
+		cfg.ConnectionEvents.Enable = true
+		cfg.ConnectionEvents.LogsExport = func(context.Context, plog.Logs) error { return nil }
+		require.NoError(t, cfg.ValidateForReceiver())
+	})
+
+	t.Run("needs a logs consumer or the printer", func(t *testing.T) {
+		cfg := loadConfig(t, envMap{"OTEL_EBPF_CONNECTION_EVENTS_ENABLE": "true"})
+		require.ErrorContains(t, cfg.Validate(), "connection events are sent through the OBI Collector receiver's logs pipeline")
+	})
+
+	t.Run("heartbeat no shorter than the checkpoint interval", func(t *testing.T) {
+		cfg := loadConfig(t, envMap{
+			"OTEL_EBPF_CONNECTION_EVENTS_ENABLE":         "true",
+			"OTEL_EBPF_CONNECTION_EVENTS_PRINT_EVENTS":   "true",
+			"OTEL_EBPF_CONNECTION_EVENTS_IDLE_HEARTBEAT": "30s",
+		})
+		require.ErrorContains(t, cfg.Validate(), "IdleHeartbeat")
+	})
+
+	t.Run("from YAML", func(t *testing.T) {
+		cfg, err := LoadConfig(bytes.NewBufferString(`
+connection_events:
+  enable: true
+  checkpoint_interval: 30s
+  idle_heartbeat: 2m
+  print_events: true
+`))
+		require.NoError(t, err)
+		assert.True(t, cfg.ConnectionEvents.Enable)
+		assert.Equal(t, 30*time.Second, cfg.ConnectionEvents.CheckpointInterval)
+		assert.Equal(t, 2*time.Minute, cfg.ConnectionEvents.IdleHeartbeat)
+		assert.True(t, cfg.ConnectionEvents.Print)
+	})
 }
 
 func TestConfigValidateStaticSkipsHostCompatibility(t *testing.T) {

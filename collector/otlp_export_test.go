@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.opentelemetry.io/collector/consumer/consumertest"
+	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
@@ -29,4 +30,12 @@ func TestMetricsExport(t *testing.T) {
 	sink := &consumertest.MetricsSink{}
 	require.NoError(t, metricsExport(sink)(t.Context(), metrics))
 	require.Equal(t, "test-metric", sink.AllMetrics()[0].ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Name())
+}
+
+func TestLogsExport(t *testing.T) {
+	logs := plog.NewLogs()
+	logs.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().SetEventName("test-event")
+	sink := &consumertest.LogsSink{}
+	require.NoError(t, logsExport(sink)(t.Context(), logs))
+	require.Equal(t, "test-event", sink.AllLogs()[0].ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).EventName())
 }

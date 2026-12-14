@@ -17,7 +17,7 @@ import (
 )
 
 // sharedController manages an OBI instance that can be shared between
-// traces and metrics receivers with the same component ID.
+// traces, metrics and logs receivers with the same component ID.
 type sharedController struct {
 	mu      sync.Mutex
 	config  *obi.Config
@@ -66,12 +66,15 @@ func NewController(id component.ID, cfg *obi.Config, v2 bool) (*Controller, erro
 		sharedControllers[id] = shared
 	} else {
 		// Update config with any new consumers
-		// The traces or metrics consumer might be set by different receivers
+		// The traces, metrics or logs consumer might be set by different receivers
 		if cfg.Traces.TracesExport != nil {
 			shared.config.Traces.TracesExport = cfg.Traces.TracesExport
 		}
 		if cfg.OTELMetrics.MetricsExport != nil {
 			shared.config.OTELMetrics.MetricsExport = cfg.OTELMetrics.MetricsExport
+		}
+		if cfg.ConnectionEvents.LogsExport != nil {
+			shared.config.ConnectionEvents.LogsExport = cfg.ConnectionEvents.LogsExport
 		}
 	}
 

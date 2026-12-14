@@ -21,13 +21,15 @@ var (
 )
 
 // NewFactory creates a factory for the receiver.
-// The receiver supports both traces and metrics pipelines.
-// When both are configured, a single OBI instance handles both.
+// The receiver supports traces, metrics and logs pipelines. Logs carry
+// connection events. When several are configured, a single OBI instance
+// handles them all.
 func NewFactory() receiver.Factory {
 	return receiver.NewFactory(
 		typeStr,
 		defaultConfig,
 		receiver.WithTraces(BuildTracesReceiver(), component.StabilityLevelAlpha),
 		receiver.WithMetrics(BuildMetricsReceiver(), component.StabilityLevelAlpha),
+		receiver.WithLogs(BuildLogsReceiver(), component.StabilityLevelAlpha),
 	)
 }

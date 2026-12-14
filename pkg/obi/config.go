@@ -75,6 +75,7 @@ const (
 	FeatureAppO11y = Feature(1 << iota)
 	FeatureNetO11y
 	FeatureStatsO11y
+	FeatureConnectionEvents
 )
 
 const (
@@ -326,8 +327,9 @@ var DefaultConfig = Config{
 		WildcardChar:              "*",
 		MaxPathSegmentCardinality: 10,
 	},
-	NetworkFlows: DefaultNetworkConfig,
-	Stats:        DefaultStatsConfig,
+	NetworkFlows:     DefaultNetworkConfig,
+	Stats:            DefaultStatsConfig,
+	ConnectionEvents: DefaultConnectionEventsConfig,
 	Discovery: services.DiscoveryConfig{
 		ExcludeOTelInstrumentedServices: true,
 		DefaultExcludeServices: services.RegexDefinitionCriteria{
@@ -381,6 +383,8 @@ type Config struct {
 	// NetworkFlows configuration for Network Observability feature
 	NetworkFlows NetworkConfig `yaml:"network"`
 	Stats        StatsConfig   `yaml:"stats"`
+
+	ConnectionEvents ConnectionEventsConfig `yaml:"connection_events"`
 
 	Filters filter.AttributesConfig `yaml:"filter"`
 
@@ -858,8 +862,9 @@ func (c *Config) validate(context validationContext) error {
 	networkEnabled := c.enabledForValidation(FeatureNetO11y, context)
 	applicationEnabled := c.enabledForValidation(FeatureAppO11y, context)
 	statsEnabled := c.enabledForValidation(FeatureStatsO11y, context)
-	if !networkEnabled && !applicationEnabled && !statsEnabled {
-		return ConfigError("at least one of 'network', 'application' or 'stats' features must be enabled. " +
+	connectionEventsEnabled := c.Enabled(FeatureConnectionEvents)
+	if !networkEnabled && !applicationEnabled && !statsEnabled && !connectionEventsEnabled {
+		return ConfigError("at least one of 'network', 'application', 'stats' or 'connection_events' features must be enabled. " +
 			"Enable an OpenTelemetry or Prometheus metrics export, then enable any of the network*, application* or stats*" +
 			"features using the 'OTEL_EBPF_METRICS_FEATURES=network,application,stats' environment variable " +
 			"or 'meter_provider: { features: [network,application,stats] }' in the YAML configuration file. ")
@@ -888,6 +893,11 @@ func (c *Config) validate(context validationContext) error {
 			" metrics exporter: otel_metrics_export or prometheus_export sections in the YAML configuration file; or the" +
 			" OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_METRICS_ENDPOINT or OTEL_EBPF_PROMETHEUS_PORT environment variables. For debugging" +
 			" purposes, you can also set OTEL_EBPF_STATS_PRINT_STATS=true")
+	}
+
+	if connectionEventsEnabled && c.ConnectionEvents.LogsExport == nil && !c.ConnectionEvents.Print {
+		return ConfigError("connection events are sent through the OBI Collector receiver's logs pipeline." +
+			" Outside the receiver, set connection_events.print_events to print them")
 	}
 
 	if !c.TracePrinter.Valid() {
@@ -1064,6 +1074,8 @@ func (c *Config) Enabled(feature Feature) bool {
 			c.Exec.IsSet() || len(c.Discovery.Services) > 0 || c.TargetPIDs.Len() > 0
 	case FeatureStatsO11y:
 		return c.promStatsO11yEnabled() || c.otelStatsO11yEnabled()
+	case FeatureConnectionEvents:
+		return c.ConnectionEvents.Enable
 	}
 	return false
 }

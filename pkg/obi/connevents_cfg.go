@@ -1,0 +1,37 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package obi // import "go.opentelemetry.io/obi/pkg/obi"
+
+import (
+	"time"
+
+	"go.opentelemetry.io/obi/pkg/export/otel/otelcfg"
+)
+
+// ConnectionEventsConfig enables TCP connection events: an opened record, a
+// checkpoint record every interval while bytes move or every heartbeat while
+// idle, and a closed record for each connection alive at a checkpoint, plus a
+// summary per interval of the connections that opened and closed in between.
+// The records are sent as logs through the OBI Collector receiver's logs
+// pipeline, and decorated from the same network.cidrs and Kubernetes metadata
+// as the network flows.
+type ConnectionEventsConfig struct {
+	Enable bool `yaml:"enable" env:"OTEL_EBPF_CONNECTION_EVENTS_ENABLE" validate:"boolean"`
+	// CheckpointInterval sets how often each open connection's bytes are read,
+	// and how often summaries are sent.
+	CheckpointInterval time.Duration `yaml:"checkpoint_interval" env:"OTEL_EBPF_CONNECTION_EVENTS_CHECKPOINT_INTERVAL" validate:"gt=0"`
+	// IdleHeartbeat sets how often an idle connection is reported anyway, so it
+	// appears in every window that long.
+	IdleHeartbeat time.Duration `yaml:"idle_heartbeat" env:"OTEL_EBPF_CONNECTION_EVENTS_IDLE_HEARTBEAT" validate:"gtefield=CheckpointInterval"`
+	// Print writes each record to the standard output.
+	Print bool `yaml:"print_events" env:"OTEL_EBPF_CONNECTION_EVENTS_PRINT_EVENTS" validate:"boolean"`
+
+	// LogsExport receives the records as logs. The OBI Collector receiver sets it.
+	LogsExport otelcfg.LogsExportFunc `yaml:"-" env:"-"`
+}
+
+var DefaultConnectionEventsConfig = ConnectionEventsConfig{
+	CheckpointInterval: time.Minute,
+	IdleHeartbeat:      5 * time.Minute,
+}
