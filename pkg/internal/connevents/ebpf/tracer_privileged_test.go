@@ -7,6 +7,7 @@ package ebpf // import "go.opentelemetry.io/obi/pkg/internal/connevents/ebpf"
 
 import (
 	"crypto/tls"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/cilium/ebpf"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
@@ -26,6 +28,7 @@ import (
 	"go.opentelemetry.io/obi/pkg/config"
 	"go.opentelemetry.io/obi/pkg/ebpf/ringbuf"
 	"go.opentelemetry.io/obi/pkg/internal/connevents"
+	"go.opentelemetry.io/obi/pkg/internal/ebpf/kprobe"
 )
 
 const (
@@ -675,4 +678,58 @@ func TestTracerNamesTheOwnerAfterItsProcessNotItsThread(t *testing.T) {
 	owner := selfOwner(t)
 	assert.Equal(t, owner, closed[clientID].Owner, "the connecting thread's process names the client's owner")
 	assert.Equal(t, owner, closed[serverID].Owner, "the accepting thread's process names the server's owner")
+}
+
+func TestTracerRunsWithoutTheKprobesWhenTheyAreRefused(t *testing.T) {
+	var refused []string
+	t.Cleanup(func() { attachKprobe = kprobe.Attach })
+	attachKprobe = func(symbol string, _ *ebpf.Program, _ bool) (io.Closer, error) {
+		refused = append(refused, symbol)
+		return nil, fmt.Errorf("injected kprobe refusal: %w", unix.EACCES)
+	}
+
+	var preexisting *conn
+	testNetNS(t, func() {
+		l := listen(t)
+		t.Cleanup(func() { l.Close() })
+		preexisting = dial(t, l)
+	})
+	t.Cleanup(preexisting.Close)
+	preexisting.exchange(t)
+
+	tr := newTestTracer(t)
+	assert.ElementsMatch(t, []string{"tcp_sendmsg", "tcp_sendmsg_locked", "inet_csk_accept"}, refused)
+	events := newEventsReader(t, tr)
+
+	client, server := socketsOf(t, tr, preexisting)
+	assertEnds(t, preexisting, client, server)
+	assert.Equal(t, connevents.RoleSourceListener, client.RoleSource, "the startup walk still runs")
+
+	var c *conn
+	testNetNS(t, func() {
+		l := listen(t)
+		t.Cleanup(func() { l.Close() })
+		c = dial(t, l)
+	})
+	_, err := c.client.Write(clientHello(t, "sni.test.example"))
+	require.NoError(t, err)
+
+	clientID, serverID := socketIDs(t, tr, c)
+	c.Close()
+
+	closed, hellos := readCloses(t, events, clientID, serverID)
+	assert.Empty(t, hellos, "TLS server names need the send kprobes")
+	assert.Equal(t, connevents.RoleSourceHandshake, closed[clientID].RoleSource)
+	assert.Equal(t, connevents.RoleServer, closed[serverID].Role)
+	assert.Equal(t, selfOwner(t), closed[clientID].Owner, "the tracepoint still owns the client at connect")
+	assert.Zero(t, closed[serverID].Owner, "accept-side owners need the accept probe")
+
+	var refusedServer *net.TCPAddr
+	testNetNS(t, func() {
+		refusedServer = &net.TCPAddr{IP: net.ParseIP(serverIP), Port: int(closedPort(t, serverIP))}
+		_, err := net.DialTCP("tcp4", &net.TCPAddr{IP: net.ParseIP(clientIP)}, refusedServer)
+		require.Error(t, err)
+	})
+	failed, _ := readFailure(t, events, refusedServer)
+	assert.Equal(t, connevents.FailureReasonRefused, failed.FailureReason)
 }
