@@ -285,6 +285,9 @@ func TestTracerSkipsLoopbackConnections(t *testing.T) {
 
 func TestTracerCountsOnlyTheFinsThatMoved(t *testing.T) {
 	tr := newTestTracer(t)
+	closes, err := ringbuf.NewReader(tr.ClosesMap())
+	require.NoError(t, err)
+	t.Cleanup(func() { closes.Close() })
 
 	var c *conn
 	testNetNS(t, func() {
@@ -294,32 +297,31 @@ func TestTracerCountsOnlyTheFinsThatMoved(t *testing.T) {
 	})
 	t.Cleanup(func() { c.server.Close() })
 	c.exchange(t)
-	clientPort, serverPort := localPort(c.client), localPort(c.server)
+	client, server := socketsOf(t, tr, c)
 
-	// The client closes and the server doesn't: the client's FIN is sent and
-	// acknowledged, and no FIN comes back.
+	// The client closes and the server doesn't. Once the server acknowledges
+	// the client's FIN, the orphaned client goes from FIN_WAIT2 to time-wait
+	// and closes, with its FIN sent and acknowledged and no FIN back.
 	require.NoError(t, c.client.Close())
-	_, err := c.server.Read(make([]byte, 1))
+	_, err = c.server.Read(make([]byte, 1))
 	require.ErrorIs(t, err, io.EOF)
 
-	var client, server connevents.Socket
-	require.Eventually(t, func() bool {
-		sockets, err := tr.Checkpoint()
-		require.NoError(t, err)
-		var foundClient, foundServer bool
-		for _, s := range sockets {
-			switch {
-			case s.LocalPort == clientPort && s.RemotePort == serverPort:
-				client, foundClient = s, true
-			case s.LocalPort == serverPort && s.RemotePort == clientPort:
-				server, foundServer = s, true
-			}
-		}
-		return foundClient && foundServer
-	}, 5*time.Second, 10*time.Millisecond)
+	closedClient, ok := readCloses(t, closes, 1)[client.ID]
+	require.True(t, ok, "the client's socket closed")
+	assert.Equal(t, uint64(clientSends), closedClient.BytesAcked, "the client's FIN isn't payload")
+	assert.Equal(t, uint64(serverSends), closedClient.BytesReceived, "no FIN came back")
 
-	assert.Equal(t, uint64(clientSends), client.BytesAcked, "the client's FIN isn't payload")
-	assert.Equal(t, uint64(serverSends), client.BytesReceived, "no FIN came back")
-	assert.Equal(t, uint64(serverSends), server.BytesAcked)
-	assert.Equal(t, uint64(clientSends), server.BytesReceived, "the client's FIN isn't payload")
+	// The server stays in CLOSE_WAIT, with the client's FIN received.
+	sockets, err := tr.Checkpoint()
+	require.NoError(t, err)
+	var found bool
+	for _, s := range sockets {
+		if s.ID != server.ID {
+			continue
+		}
+		found = true
+		assert.Equal(t, uint64(serverSends), s.BytesAcked)
+		assert.Equal(t, uint64(clientSends), s.BytesReceived, "the client's FIN isn't payload")
+	}
+	assert.True(t, found, "the server's socket is still open")
 }
