@@ -62,7 +62,7 @@ func startSourceWithListeners(t *testing.T, listeners []connevents.Listener, che
 	src := &source{
 		interval:   testInterval,
 		tracker:    connevents.NewTracker(time.Now(), testInterval, 5*testInterval),
-		inventory:  connevents.NewListenerInventory(time.Now()),
+		inventory:  connevents.NewListenerInventory(time.Now(), testInterval, 5*testInterval),
 		nameOwner:  nameOwner,
 		listeners:  listeners,
 		checkpoint: checkpoint,
@@ -170,15 +170,23 @@ func TestSourceReportsListenersAtStartupAndAsTheyChange(t *testing.T) {
 	events <- connevents.Event{Listener: &started}
 	events <- connevents.Event{Listener: &connevents.Listener{ID: 1, State: connevents.ListenerStopped, Time: time.Now()}}
 
-	want := []connevents.ListenerState{connevents.ListenerListening, connevents.ListenerStopped}
-	for _, state := range want {
-		r := testutil.ReadChannel(t, records, testTimeout)
-		require.Len(t, r, 1)
-		assert.Equal(t, connevents.EventListener, r[0].Event)
-		assert.Equal(t, state, r[0].ListenerState)
-		assert.False(t, r[0].Preexisting)
-		assert.Equal(t, "web.service", r[0].OwnerNames.Unit)
-	}
+	started2 := testutil.ReadChannel(t, records, testTimeout)
+	require.Len(t, started2, 1)
+	assert.Equal(t, connevents.ListenerListening, started2[0].ListenerState)
+	assert.False(t, started2[0].Preexisting)
+	assert.False(t, started2[0].Heartbeat)
+	assert.Equal(t, "web.service", started2[0].OwnerNames.Unit)
+
+	stopped := testutil.ReadChannel(t, records, testTimeout)
+	require.Len(t, stopped, 1)
+	assert.Equal(t, connevents.ListenerStopped, stopped[0].ListenerState)
+	assert.Equal(t, uint64(1), stopped[0].ID)
+	assert.True(t, stopped[0].Preexisting)
+
+	heartbeat := testutil.ReadChannel(t, records, testTimeout)
+	require.Len(t, heartbeat, 1, "the stopped listener isn't reported again")
+	assert.True(t, heartbeat[0].Heartbeat)
+	assert.Equal(t, uint64(2), heartbeat[0].ID)
 }
 
 func TestUntilNextTickAlignsToTheInterval(t *testing.T) {

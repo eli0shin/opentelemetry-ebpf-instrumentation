@@ -358,7 +358,7 @@
         "idle_heartbeat": {
           "type": "string",
           "pattern": "^[0-9]+(ms|s|m)$",
-          "description": "Sets how often an idle connection is reported anyway, so it appears in every window that long.",
+          "description": "Sets how often an idle connection is reported anyway, and how often every listener is reported again, so they appear in every window that long.",
           "default": "5m",
           "examples": [
             "30s",
@@ -375,7 +375,7 @@
         }
       },
       "type": "object",
-      "description": "ConnectionEventsConfig enables TCP connection events: an opened record, a checkpoint record every interval while bytes move or every heartbeat while idle, and a closed record for each connection alive at a checkpoint, plus a summary per interval of the connections that opened and closed in between, and a failure record per interval of the connect attempts that never established. It also sends a listener record for each listening TCP socket at startup, and whenever a socket starts or stops listening. The records are sent as logs through the OBI Collector receiver's logs pipeline, and decorated from the same network.cidrs and Kubernetes metadata as the network flows."
+      "description": "ConnectionEventsConfig enables TCP connection events: an opened record, a checkpoint record every interval while bytes move or every heartbeat while idle, and a closed record for each connection alive at a checkpoint, plus a summary per interval of the connections that opened and closed in between, and a failure record per interval of the connect attempts that never established. It also sends a listener record for each listening TCP socket at startup, every idle heartbeat, and whenever a socket starts or stops listening. The records are sent as logs through the OBI Collector receiver's logs pipeline, and decorated from the same network.cidrs and Kubernetes metadata as the network flows."
     },
     "ContextPropagationMode": {
       "oneOf": [

@@ -98,6 +98,7 @@ func putListener(m pcommon.Map, r *connevents.Record) {
 	m.PutStr("listener.id", strconv.FormatUint(r.ID, 10))
 	m.PutStr("listener.state", r.ListenerState.String())
 	m.PutBool("listener.preexisting", r.Preexisting)
+	m.PutBool("listener.heartbeat", r.Heartbeat)
 	m.PutStr("network.transport", "tcp")
 	m.PutStr("network.type", networkType(&r.Attrs.DstAddr))
 	m.PutStr("server.address", r.Attrs.DstAddr.IP().String())

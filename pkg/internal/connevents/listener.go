@@ -54,18 +54,32 @@ type Listener struct {
 // ListenerInventory keeps the listening sockets the agent has reported, so it
 // reports each start and stop once: the startup walk can see a socket that
 // also started listening after the tracepoint attached, and it sees a socket
-// that several processes hold once per process.
+// that several processes hold once per process. Every heartbeat it reports
+// each listener again, so any window that long holds the whole inventory.
 //
 // ListenerInventory is not safe for concurrent use.
 type ListenerInventory struct {
-	startedAt time.Time
-	listening map[uint64]*Listener
+	startedAt      time.Time
+	heartbeatTicks uint64
+	tick           uint64
+	listening      map[uint64]*inventoried
+}
+
+type inventoried struct {
+	listener Listener
+	// whether the startup walk found it
+	preexisting bool
 }
 
 // NewListenerInventory creates a ListenerInventory for an agent that started
-// at startedAt.
-func NewListenerInventory(startedAt time.Time) *ListenerInventory {
-	return &ListenerInventory{startedAt: startedAt, listening: map[uint64]*Listener{}}
+// at startedAt, ticked every interval, that reports every listener again each
+// heartbeat.
+func NewListenerInventory(startedAt time.Time, interval, heartbeat time.Duration) *ListenerInventory {
+	return &ListenerInventory{
+		startedAt:      startedAt,
+		heartbeatTicks: uint64(max(1, heartbeat/interval)),
+		listening:      map[uint64]*inventoried{},
+	}
 }
 
 // Startup takes the listening sockets the startup walk found and returns a
@@ -74,17 +88,15 @@ func NewListenerInventory(startedAt time.Time) *ListenerInventory {
 func (inv *ListenerInventory) Startup(found []Listener) []*Record {
 	for i := range found {
 		l := &found[i]
-		if known, ok := inv.listening[l.ID]; ok && known.Owner.PID != 0 {
+		if known, ok := inv.listening[l.ID]; ok && known.listener.Owner.PID != 0 {
 			continue
 		}
-		inv.listening[l.ID] = l
+		inv.listening[l.ID] = &inventoried{listener: *l, preexisting: true}
 	}
 
 	records := make([]*Record, 0, len(inv.listening))
-	for _, l := range inv.listening {
-		r := listenerRecord(inv.startedAt, l)
-		r.Preexisting = true
-		records = append(records, r)
+	for _, entry := range inv.listening {
+		records = append(records, entry.record(inv.startedAt))
 	}
 	return records
 }
@@ -99,8 +111,9 @@ func (inv *ListenerInventory) Change(l *Listener) *Record {
 		if ok {
 			return nil
 		}
-		inv.listening[l.ID] = l
-		return listenerRecord(l.Time, l)
+		entry := &inventoried{listener: *l}
+		inv.listening[l.ID] = entry
+		return entry.record(l.Time)
 	}
 
 	if !ok {
@@ -108,12 +121,31 @@ func (inv *ListenerInventory) Change(l *Listener) *Record {
 	}
 	delete(inv.listening, l.ID)
 
-	stopped := *known
-	stopped.State = ListenerStopped
-	return listenerRecord(l.Time, &stopped)
+	known.listener.State = ListenerStopped
+	return known.record(l.Time)
 }
 
-func listenerRecord(at time.Time, l *Listener) *Record {
+// Tick takes a checkpoint. Every heartbeat it returns a heartbeat record for
+// each listener, with its owner named again by name: a pod's listener often
+// starts before the Kubernetes informer knows the pod.
+func (inv *ListenerInventory) Tick(now time.Time, name func(Owner) OwnerNames) []*Record {
+	inv.tick++
+	if inv.tick%inv.heartbeatTicks != 0 {
+		return nil
+	}
+
+	records := make([]*Record, 0, len(inv.listening))
+	for _, entry := range inv.listening {
+		entry.listener.OwnerNames = name(entry.listener.Owner)
+		r := entry.record(now)
+		r.Heartbeat = true
+		records = append(records, r)
+	}
+	return records
+}
+
+func (e *inventoried) record(at time.Time) *Record {
+	l := &e.listener
 	return &Record{
 		Event:         EventListener,
 		Time:          at,
@@ -122,6 +154,7 @@ func listenerRecord(at time.Time, l *Listener) *Record {
 		OwnerNames:    l.OwnerNames,
 		ID:            l.ID,
 		NetNS:         l.NetNS,
+		Preexisting:   e.preexisting,
 		ListenerState: l.State,
 	}
 }

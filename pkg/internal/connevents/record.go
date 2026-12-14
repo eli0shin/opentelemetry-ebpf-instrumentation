@@ -81,6 +81,8 @@ type Record struct {
 
 	// Listeners.
 	ListenerState ListenerState
+	// Heartbeat marks a listener reported again because it is still listening.
+	Heartbeat bool
 }
 
 // RecordAttrs gives the pipeline's decorators access to a record's ends.
