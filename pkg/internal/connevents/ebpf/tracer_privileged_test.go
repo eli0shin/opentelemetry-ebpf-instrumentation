@@ -36,6 +36,13 @@ const (
 	serverSends = 2000
 )
 
+// Locking the main goroutine to the main thread keeps every test off the
+// thread-group leader, so a test that renames its locked thread never renames
+// the process.
+func init() {
+	runtime.LockOSThread()
+}
+
 // conn is one connection with both ends in a test network namespace, whose
 // two addresses keep it from being filtered out as loopback or self traffic.
 type conn struct {
