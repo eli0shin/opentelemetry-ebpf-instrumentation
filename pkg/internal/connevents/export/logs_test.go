@@ -229,3 +229,93 @@ func TestUnitOwnedSummaryHasNoProcess(t *testing.T) {
 		assert.NotContains(t, m, k)
 	}
 }
+
+func TestListenerRecord(t *testing.T) {
+	attrs := pipe.CommonAttrs{DstAddr: pipe.IPAddr(net.ParseIP("10.0.0.2").To16()), DstPort: 8080}
+	attrs.Metadata = map[attr.Name]string{
+		attr.K8sClusterName:  "homelab",
+		attr.DstCIDR:         "pods",
+		attr.K8sDstNamespace: "default",
+		attr.K8sDstOwnerName: "web",
+		attr.K8sDstOwnerType: "Deployment",
+		attr.K8sDstNodeName:  "worker-1",
+	}
+
+	lr := onlyRecord(t, Logs([]*connevents.Record{{
+		Event:         connevents.EventListener,
+		Time:          at,
+		Attrs:         attrs,
+		ID:            42,
+		NetNS:         4026531840,
+		ListenerState: connevents.ListenerListening,
+		Preexisting:   true,
+		Owner:         connevents.Owner{PID: 1234, Comm: "web", CgroupID: 99},
+		OwnerNames:    connevents.OwnerNames{PodName: "web-abc", PodNamespace: "default"},
+	}}))
+
+	assert.Equal(t, at, lr.Timestamp().AsTime())
+	assert.Equal(t, "listener", lr.EventName())
+	assert.Equal(t, map[string]any{
+		"event.name":              "listener",
+		"listener.id":             "42",
+		"listener.state":          "listening",
+		"listener.preexisting":    true,
+		"network.transport":       "tcp",
+		"network.type":            "ipv4",
+		"network.namespace":       int64(4026531840),
+		"server.address":          "10.0.0.2",
+		"server.port":             int64(8080),
+		"server.cidr":             "pods",
+		"k8s.cluster.name":        "homelab",
+		"k8s.server.namespace":    "default",
+		"k8s.server.owner.name":   "web",
+		"k8s.server.owner.type":   "Deployment",
+		"k8s.server.node.name":    "worker-1",
+		"process.pid":             int64(1234),
+		"process.executable.name": "web",
+		"k8s.pod.name":            "web-abc",
+		"k8s.namespace.name":      "default",
+	}, lr.Attributes().AsRaw())
+}
+
+func TestStoppedWildcardListenerRecord(t *testing.T) {
+	lr := onlyRecord(t, Logs([]*connevents.Record{{
+		Event:         connevents.EventListener,
+		Time:          at,
+		Attrs:         pipe.CommonAttrs{DstAddr: pipe.IPAddr(net.IPv6zero), DstPort: 22},
+		ID:            7,
+		ListenerState: connevents.ListenerStopped,
+		OwnerNames:    connevents.OwnerNames{Unit: "ssh.service"},
+	}}))
+
+	m := lr.Attributes().AsRaw()
+	assert.Equal(t, "stopped", m["listener.state"])
+	assert.Equal(t, false, m["listener.preexisting"])
+	assert.Equal(t, "::", m["server.address"])
+	assert.Equal(t, "ipv6", m["network.type"])
+	assert.Equal(t, "ssh.service", m["systemd.unit"])
+	for _, k := range []string{"connection.role", "client.address", "client.port", "connection.id"} {
+		assert.NotContains(t, m, k)
+	}
+}
+
+func TestWildcardListenerHasNoServerCIDR(t *testing.T) {
+	for _, wildcard := range []net.IP{net.IPv4zero, net.IPv6zero} {
+		t.Run(wildcard.String(), func(t *testing.T) {
+			lr := onlyRecord(t, Logs([]*connevents.Record{{
+				Event: connevents.EventListener,
+				Time:  at,
+				Attrs: pipe.CommonAttrs{
+					DstAddr:  pipe.IPAddr(wildcard.To16()),
+					DstPort:  22,
+					Metadata: map[attr.Name]string{attr.DstCIDR: "internet"},
+				},
+				ListenerState: connevents.ListenerListening,
+			}}))
+
+			m := lr.Attributes().AsRaw()
+			assert.Equal(t, wildcard.String(), m["server.address"])
+			assert.NotContains(t, m, "server.cidr")
+		})
+	}
+}

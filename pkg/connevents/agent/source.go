@@ -11,15 +11,18 @@ import (
 	"go.opentelemetry.io/obi/pkg/pipe/msg"
 )
 
-// source is the pipeline's first node. It runs a checkpoint at startup and at
-// every multiple of the interval in wall-clock time, and takes each closed
-// socket and each ClientHello as it arrives. All go through the one Tracker in
-// this goroutine, each socket with its owner named first, so the Tracker can
-// fold connections by pod or unit.
+// source is the pipeline's first node. It reports the listeners the startup
+// walk found, runs a checkpoint at startup and at every multiple of the
+// interval in wall-clock time, and takes each closed socket, ClientHello and
+// listener change as it arrives. All go through the one Tracker and the one
+// ListenerInventory in this goroutine, each socket and listener with its owner
+// named first, so the Tracker can fold connections by pod or unit.
 type source struct {
 	interval   time.Duration
 	tracker    *connevents.Tracker
-	nameOwner  func(*connevents.Socket)
+	inventory  *connevents.ListenerInventory
+	nameOwner  func(connevents.Owner) connevents.OwnerNames
+	listeners  []connevents.Listener
 	checkpoint func() ([]connevents.Socket, error)
 	events     <-chan connevents.Event
 	out        *msg.Queue[[]*connevents.Record]
@@ -28,6 +31,7 @@ type source struct {
 func (s *source) run(ctx context.Context) {
 	defer s.out.Close()
 
+	s.startupListeners(ctx)
 	s.tick(ctx, time.Now())
 	timer := time.NewTimer(untilNextTick(time.Now(), s.interval))
 	defer timer.Stop()
@@ -53,11 +57,26 @@ func (s *source) handle(ctx context.Context, ev *connevents.Event) {
 	case ev.ClientHello != nil:
 		s.tracker.ClientHello(ev.ClientHello)
 	case ev.Closed != nil:
-		s.nameOwner(ev.Closed)
+		ev.Closed.OwnerNames = s.nameOwner(ev.Closed.Owner)
 		if r := s.tracker.Close(ev.Closed); r != nil {
 			s.out.SendCtx(ctx, []*connevents.Record{r})
 		}
+	case ev.Listener != nil:
+		ev.Listener.OwnerNames = s.nameOwner(ev.Listener.Owner)
+		if r := s.inventory.Change(ev.Listener); r != nil {
+			s.out.SendCtx(ctx, []*connevents.Record{r})
+		}
 	}
+}
+
+func (s *source) startupListeners(ctx context.Context) {
+	for i := range s.listeners {
+		s.listeners[i].OwnerNames = s.nameOwner(s.listeners[i].Owner)
+	}
+	if records := s.inventory.Startup(s.listeners); len(records) > 0 {
+		s.out.SendCtx(ctx, records)
+	}
+	s.listeners = nil
 }
 
 func (s *source) tick(ctx context.Context, now time.Time) {
@@ -67,7 +86,7 @@ func (s *source) tick(ctx context.Context, now time.Time) {
 		return
 	}
 	for i := range sockets {
-		s.nameOwner(&sockets[i])
+		sockets[i].OwnerNames = s.nameOwner(sockets[i].Owner)
 	}
 	if records := s.tracker.Tick(now, sockets); len(records) > 0 {
 		s.out.SendCtx(ctx, records)

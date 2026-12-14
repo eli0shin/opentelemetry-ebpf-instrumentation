@@ -1,8 +1,8 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-// Package export sends connection event records out of the pipeline, as OTLP
-// logs and to the standard output.
+// Package export sends connection and listener event records out of the
+// pipeline, as OTLP logs and to the standard output.
 package export // import "go.opentelemetry.io/obi/pkg/internal/connevents/export"
 
 import (
@@ -61,6 +61,11 @@ func Logs(records []*connevents.Record) plog.Logs {
 
 func putAttributes(m pcommon.Map, r *connevents.Record) {
 	m.PutStr(attrEventName, string(r.Event))
+	if r.Event == connevents.EventListener {
+		putListener(m, r)
+		return
+	}
+
 	m.PutStr("connection.role", r.Role.String())
 	m.PutStr("network.transport", "tcp")
 	m.PutStr("network.type", networkType(&r.Attrs.SrcAddr))
@@ -72,12 +77,7 @@ func putAttributes(m pcommon.Map, r *connevents.Record) {
 		m.PutStr("tls.client.server_name", r.ServerName)
 	}
 
-	for _, d := range decorations {
-		if v, ok := r.Attrs.Metadata[d.from]; ok && v != "" {
-			m.PutStr(d.to, v)
-		}
-	}
-
+	putDecorations(m, r)
 	putOwner(m, r)
 
 	switch r.Event {
@@ -89,6 +89,36 @@ func putAttributes(m pcommon.Map, r *connevents.Record) {
 	default:
 		putBytes(m, r)
 		putIndividual(m, r)
+	}
+}
+
+// putListener sets a listener's attributes. Its listening end is the server
+// end of the connections it accepts.
+func putListener(m pcommon.Map, r *connevents.Record) {
+	m.PutStr("listener.id", strconv.FormatUint(r.ID, 10))
+	m.PutStr("listener.state", r.ListenerState.String())
+	m.PutBool("listener.preexisting", r.Preexisting)
+	m.PutStr("network.transport", "tcp")
+	m.PutStr("network.type", networkType(&r.Attrs.DstAddr))
+	m.PutStr("server.address", r.Attrs.DstAddr.IP().String())
+	m.PutInt("server.port", int64(r.Attrs.DstPort))
+	m.PutInt("network.namespace", int64(r.NetNS))
+
+	putDecorations(m, r)
+	putOwner(m, r)
+
+	// A wildcard bind has no address of its own, but falls in a catch-all
+	// entry such as 0.0.0.0/0.
+	if r.Attrs.DstAddr.IP().IsUnspecified() {
+		m.Remove("server.cidr")
+	}
+}
+
+func putDecorations(m pcommon.Map, r *connevents.Record) {
+	for _, d := range decorations {
+		if v, ok := r.Attrs.Metadata[d.from]; ok && v != "" {
+			m.PutStr(d.to, v)
+		}
 	}
 }
 

@@ -22,6 +22,8 @@ func NewTracer(_ *config.EBPFTracer) (*Tracer, error) {
 
 func (t *Tracer) EventsMap() *ebpf.Map { return nil }
 
+func (t *Tracer) Listeners() []connevents.Listener { return nil }
+
 func (t *Tracer) Checkpoint() ([]connevents.Socket, error) { return nil, nil }
 
 func (t *Tracer) Close() error { return nil }
