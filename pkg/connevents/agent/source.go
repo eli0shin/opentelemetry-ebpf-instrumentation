@@ -13,12 +13,13 @@ import (
 
 // source is the pipeline's first node. It runs a checkpoint at startup and at
 // every multiple of the interval in wall-clock time, and takes each closed
-// socket as it arrives. Both go through the one Tracker in this goroutine.
+// socket and each ClientHello as it arrives. All go through the one Tracker in
+// this goroutine.
 type source struct {
 	interval   time.Duration
 	tracker    *connevents.Tracker
 	checkpoint func() ([]connevents.Socket, error)
-	closes     <-chan connevents.Socket
+	events     <-chan connevents.Event
 	out        *msg.Queue[[]*connevents.Record]
 }
 
@@ -36,13 +37,22 @@ func (s *source) run(ctx context.Context) {
 		case now := <-timer.C:
 			s.tick(ctx, now)
 			timer.Reset(untilNextTick(time.Now(), s.interval))
-		case sock, ok := <-s.closes:
+		case ev, ok := <-s.events:
 			if !ok {
 				return
 			}
-			if r := s.tracker.Close(&sock); r != nil {
-				s.out.SendCtx(ctx, []*connevents.Record{r})
-			}
+			s.handle(ctx, &ev)
+		}
+	}
+}
+
+func (s *source) handle(ctx context.Context, ev *connevents.Event) {
+	switch {
+	case ev.ClientHello != nil:
+		s.tracker.ClientHello(ev.ClientHello)
+	case ev.Closed != nil:
+		if r := s.tracker.Close(ev.Closed); r != nil {
+			s.out.SendCtx(ctx, []*connevents.Record{r})
 		}
 	}
 }

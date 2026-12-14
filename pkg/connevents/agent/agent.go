@@ -48,19 +48,19 @@ func (a *ConnectionEvents) Run(ctx context.Context) error {
 	}
 	defer tracer.Close()
 
-	closesReader, err := ringbuf.NewReader(tracer.ClosesMap())
+	eventsReader, err := ringbuf.NewReader(tracer.EventsMap())
 	if err != nil {
-		return fmt.Errorf("reading closed connections: %w", err)
+		return fmt.Errorf("reading connection events: %w", err)
 	}
-	closes := make(chan connevents.Socket)
-	go readCloses(ctx, closesReader, closes)
+	events := make(chan connevents.Event)
+	go readEvents(ctx, eventsReader, events)
 
 	cfg := &a.cfg.ConnectionEvents
 	graph, err := a.buildPipeline(ctx, &source{
 		interval:   cfg.CheckpointInterval,
 		tracker:    connevents.NewTracker(startedAt, cfg.CheckpointInterval, cfg.IdleHeartbeat),
 		checkpoint: tracer.Checkpoint,
-		closes:     closes,
+		events:     events,
 	})
 	if err != nil {
 		return fmt.Errorf("creating the connection events pipeline: %w", err)
@@ -77,9 +77,9 @@ func (a *ConnectionEvents) Run(ctx context.Context) error {
 	return nil
 }
 
-// readCloses sends each closed connection from the ring buffer to out, until
-// ctx is canceled.
-func readCloses(ctx context.Context, rd *ringbuf.Reader, out chan<- connevents.Socket) {
+// readEvents sends each event from the ring buffer to out, in order, until ctx
+// is canceled.
+func readEvents(ctx context.Context, rd *ringbuf.Reader, out chan<- connevents.Event) {
 	defer close(out)
 	go func() {
 		<-ctx.Done()
@@ -92,18 +92,18 @@ func readCloses(ctx context.Context, rd *ringbuf.Reader, out chan<- connevents.S
 			return
 		}
 		if err != nil {
-			alog().Warn("can't read a closed connection", "error", err)
+			alog().Warn("can't read a connection event", "error", err)
 			continue
 		}
 
-		sock, err := ebpf.ParseRecord(rec.RawSample)
+		ev, err := ebpf.ParseEvent(rec.RawSample)
 		if err != nil {
-			alog().Warn("can't parse a closed connection", "error", err)
+			alog().Warn("can't parse a connection event", "error", err)
 			continue
 		}
 
 		select {
-		case out <- sock:
+		case out <- ev:
 		case <-ctx.Done():
 			return
 		}

@@ -41,6 +41,10 @@ type Record struct {
 
 	Role Role
 
+	// ServerName is the TLS server name the client asked for, when the client
+	// is the reporting socket and its first send was a ClientHello.
+	ServerName string
+
 	FromClient Bytes
 	FromServer Bytes
 

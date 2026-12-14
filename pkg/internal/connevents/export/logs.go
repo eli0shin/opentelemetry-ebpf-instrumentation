@@ -68,6 +68,9 @@ func putAttributes(m pcommon.Map, r *connevents.Record) {
 	m.PutStr("client.address", r.Attrs.SrcAddr.IP().String())
 	m.PutStr("server.address", r.Attrs.DstAddr.IP().String())
 	m.PutInt("server.port", int64(r.Attrs.DstPort))
+	if r.ServerName != "" {
+		m.PutStr("tls.client.server_name", r.ServerName)
+	}
 
 	for _, d := range decorations {
 		if v, ok := r.Attrs.Metadata[d.from]; ok && v != "" {

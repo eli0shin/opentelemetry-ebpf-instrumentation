@@ -6,6 +6,7 @@
 package ebpf // import "go.opentelemetry.io/obi/pkg/internal/connevents/ebpf"
 
 import (
+	"crypto/tls"
 	"io"
 	"net"
 	"runtime"
@@ -156,9 +157,18 @@ func assertEnds(t *testing.T, c *conn, client, server connevents.Socket) {
 	assert.NotEqual(t, client.ID, server.ID)
 }
 
-// readCloses reads close records until it has seen those of ids. The tracer
-// sees every socket on the kernel, so it skips other connections' records.
-func readCloses(t *testing.T, closes *ringbuf.Reader, ids ...uint64) map[uint64]connevents.Socket {
+func newEventsReader(t *testing.T, tr *Tracer) *ringbuf.Reader {
+	t.Helper()
+	events, err := ringbuf.NewReader(tr.EventsMap())
+	require.NoError(t, err)
+	t.Cleanup(func() { events.Close() })
+	return events
+}
+
+// readCloses reads events until it has seen the close records of ids, and
+// returns those and the ClientHellos of ids before them. The tracer sees every
+// socket on the kernel, so it skips other connections' events.
+func readCloses(t *testing.T, events *ringbuf.Reader, ids ...uint64) (map[uint64]connevents.Socket, map[uint64][]*connevents.ClientHello) {
 	t.Helper()
 	wanted := map[uint64]bool{}
 	for _, id := range ids {
@@ -166,17 +176,21 @@ func readCloses(t *testing.T, closes *ringbuf.Reader, ids ...uint64) map[uint64]
 	}
 
 	closed := map[uint64]connevents.Socket{}
-	closes.SetDeadline(time.Now().Add(5 * time.Second))
+	hellos := map[uint64][]*connevents.ClientHello{}
+	events.SetDeadline(time.Now().Add(5 * time.Second))
 	for len(closed) < len(wanted) {
-		rec, err := closes.Read()
+		rec, err := events.Read()
 		require.NoError(t, err)
-		s, err := ParseRecord(rec.RawSample)
+		ev, err := ParseEvent(rec.RawSample)
 		require.NoError(t, err)
-		if wanted[s.ID] {
-			closed[s.ID] = s
+		switch {
+		case ev.Closed != nil && wanted[ev.Closed.ID]:
+			closed[ev.Closed.ID] = *ev.Closed
+		case ev.ClientHello != nil && wanted[ev.ClientHello.ID]:
+			hellos[ev.ClientHello.ID] = append(hellos[ev.ClientHello.ID], ev.ClientHello)
 		}
 	}
-	return closed
+	return closed, hellos
 }
 
 func TestTracerFindsConnectionsOpenAtStartup(t *testing.T) {
@@ -201,9 +215,7 @@ func TestTracerFindsConnectionsOpenAtStartup(t *testing.T) {
 
 func TestTracerFollowsConnectionsFromHandshakeToClose(t *testing.T) {
 	tr := newTestTracer(t)
-	closes, err := ringbuf.NewReader(tr.ClosesMap())
-	require.NoError(t, err)
-	t.Cleanup(func() { closes.Close() })
+	events := newEventsReader(t, tr)
 
 	var c *conn
 	testNetNS(t, func() {
@@ -221,7 +233,7 @@ func TestTracerFollowsConnectionsFromHandshakeToClose(t *testing.T) {
 
 	c.Close()
 
-	closed := readCloses(t, closes, client.ID, server.ID)
+	closed, _ := readCloses(t, events, client.ID, server.ID)
 	closedClient, closedServer := closed[client.ID], closed[server.ID]
 	assertEnds(t, c, closedClient, closedServer)
 	assert.Equal(t, uint64(clientSends), closedClient.BytesAcked)
@@ -239,9 +251,7 @@ func TestTracerFollowsConnectionsFromHandshakeToClose(t *testing.T) {
 
 func TestTracerReportsAResetConnection(t *testing.T) {
 	tr := newTestTracer(t)
-	closes, err := ringbuf.NewReader(tr.ClosesMap())
-	require.NoError(t, err)
-	t.Cleanup(func() { closes.Close() })
+	events := newEventsReader(t, tr)
 
 	var c *conn
 	testNetNS(t, func() {
@@ -255,11 +265,11 @@ func TestTracerReportsAResetConnection(t *testing.T) {
 	// Closing with a zero linger sends a reset instead of a FIN.
 	require.NoError(t, c.client.SetLinger(0))
 	require.NoError(t, c.client.Close())
-	_, err = c.server.Read(make([]byte, 1))
+	_, err := c.server.Read(make([]byte, 1))
 	require.Error(t, err)
 	require.NoError(t, c.server.Close())
 
-	closed := readCloses(t, closes, client.ID, server.ID)
+	closed, _ := readCloses(t, events, client.ID, server.ID)
 	assert.Equal(t, connevents.CloseReasonReset, closed[server.ID].CloseReason)
 	assert.Equal(t, connevents.CloseReasonNormal, closed[client.ID].CloseReason, "the side that sent the reset saw no error")
 
@@ -295,9 +305,7 @@ func TestTracerSkipsLoopbackConnections(t *testing.T) {
 
 func TestTracerCountsOnlyTheFinsThatMoved(t *testing.T) {
 	tr := newTestTracer(t)
-	closes, err := ringbuf.NewReader(tr.ClosesMap())
-	require.NoError(t, err)
-	t.Cleanup(func() { closes.Close() })
+	events := newEventsReader(t, tr)
 
 	var c *conn
 	testNetNS(t, func() {
@@ -313,10 +321,11 @@ func TestTracerCountsOnlyTheFinsThatMoved(t *testing.T) {
 	// the client's FIN, the orphaned client goes from FIN_WAIT2 to time-wait
 	// and closes, with its FIN sent and acknowledged and no FIN back.
 	require.NoError(t, c.client.Close())
-	_, err = c.server.Read(make([]byte, 1))
+	_, err := c.server.Read(make([]byte, 1))
 	require.ErrorIs(t, err, io.EOF)
 
-	closedClient, ok := readCloses(t, closes, client.ID)[client.ID]
+	closes, _ := readCloses(t, events, client.ID)
+	closedClient, ok := closes[client.ID]
 	require.True(t, ok, "the client's socket closed")
 	assert.Equal(t, uint64(clientSends), closedClient.BytesAcked, "the client's FIN isn't payload")
 	assert.Equal(t, uint64(serverSends), closedClient.BytesReceived, "no FIN came back")
@@ -336,20 +345,21 @@ func TestTracerCountsOnlyTheFinsThatMoved(t *testing.T) {
 	assert.True(t, found, "the server's socket is still open")
 }
 
-// readFailure reads close records until it sees the failed connect attempt to
-// server, and returns it with the failed attempts read before it. The tracer
-// sees every socket on the kernel, so it skips other connections' records.
-func readFailure(t *testing.T, closes *ringbuf.Reader, server *net.TCPAddr) (failed connevents.Socket, before []connevents.Socket) {
+// readFailure reads events until it sees the failed connect attempt to server,
+// and returns it with the failed attempts read before it. The tracer sees every
+// socket on the kernel, so it skips other connections' events.
+func readFailure(t *testing.T, events *ringbuf.Reader, server *net.TCPAddr) (failed connevents.Socket, before []connevents.Socket) {
 	t.Helper()
-	closes.SetDeadline(time.Now().Add(5 * time.Second))
+	events.SetDeadline(time.Now().Add(5 * time.Second))
 	for {
-		rec, err := closes.Read()
+		rec, err := events.Read()
 		require.NoError(t, err)
-		s, err := ParseRecord(rec.RawSample)
+		ev, err := ParseEvent(rec.RawSample)
 		require.NoError(t, err)
-		if s.FailureReason == 0 {
+		if ev.Closed == nil || ev.Closed.FailureReason == 0 {
 			continue
 		}
+		s := *ev.Closed
 		if s.RemoteAddr.IP().Equal(server.IP) && int(s.RemotePort) == server.Port {
 			return s, before
 		}
@@ -369,12 +379,10 @@ func closedPort(t *testing.T, ip string) uint16 {
 
 func TestTracerReportsARefusedConnectAttempt(t *testing.T) {
 	tr := newTestTracer(t)
-	closes, err := ringbuf.NewReader(tr.ClosesMap())
-	require.NoError(t, err)
-	t.Cleanup(func() { closes.Close() })
+	events := newEventsReader(t, tr)
 
 	loopback := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(closedPort(t, "127.0.0.1"))}
-	_, err = net.DialTCP("tcp4", nil, loopback)
+	_, err := net.DialTCP("tcp4", nil, loopback)
 	require.Error(t, err)
 
 	var server *net.TCPAddr
@@ -384,7 +392,7 @@ func TestTracerReportsARefusedConnectAttempt(t *testing.T) {
 		require.Error(t, err)
 	})
 
-	failed, before := readFailure(t, closes, server)
+	failed, before := readFailure(t, events, server)
 	for _, s := range before {
 		assert.False(t, s.RemoteAddr.IP().IsLoopback() && int(s.RemotePort) == loopback.Port,
 			"a loopback attempt was reported")
@@ -404,9 +412,7 @@ func TestTracerReportsARefusedConnectAttempt(t *testing.T) {
 
 func TestTracerReportsAnAbortedConnectAttemptAsOther(t *testing.T) {
 	tr := newTestTracer(t)
-	closes, err := ringbuf.NewReader(tr.ClosesMap())
-	require.NoError(t, err)
-	t.Cleanup(func() { closes.Close() })
+	events := newEventsReader(t, tr)
 
 	// A route through the loopback interface to an address no interface
 	// holds: the SYN is dropped, and the dial gives up before any answer.
@@ -425,8 +431,94 @@ func TestTracerReportsAnAbortedConnectAttemptAsOther(t *testing.T) {
 		require.Error(t, err)
 	})
 
-	failed, _ := readFailure(t, closes, server)
+	failed, _ := readFailure(t, events, server)
 	assert.Equal(t, connevents.FailureReasonOther, failed.FailureReason)
 	assert.Equal(t, connevents.RoleClient, failed.Role)
 	assert.Equal(t, clientIP, failed.LocalAddr.IP().String())
+}
+
+// clientHello returns the first send of a Go TLS client connecting to
+// serverName.
+func clientHello(t *testing.T, serverName string) []byte {
+	t.Helper()
+	client, server := net.Pipe()
+	t.Cleanup(func() { server.Close() })
+
+	go func() {
+		conn := tls.Client(client, &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12})
+		_ = conn.Handshake()
+	}()
+
+	buf := make([]byte, 64*1024)
+	n, err := server.Read(buf)
+	require.NoError(t, err)
+	client.Close()
+	return buf[:n]
+}
+
+func socketIDs(t *testing.T, tr *Tracer, c *conn) (client, server uint64) {
+	t.Helper()
+	clientPort, serverPort := localPort(c.client), localPort(c.server)
+	sockets, err := tr.Checkpoint()
+	require.NoError(t, err)
+	for _, s := range sockets {
+		switch {
+		case s.LocalPort == clientPort && s.RemotePort == serverPort:
+			client = s.ID
+		case s.LocalPort == serverPort && s.RemotePort == clientPort:
+			server = s.ID
+		}
+	}
+	require.NotZero(t, client)
+	require.NotZero(t, server)
+	return client, server
+}
+
+func TestTracerReportsOnlyTheClientsFirstSend(t *testing.T) {
+	tr := newTestTracer(t)
+	events := newEventsReader(t, tr)
+
+	var c *conn
+	testNetNS(t, func() {
+		l := listen(t)
+		t.Cleanup(func() { l.Close() })
+		c = dial(t, l)
+	})
+	clientID, serverID := socketIDs(t, tr, c)
+
+	hello := clientHello(t, "sni.test.example")
+	for _, w := range []*net.TCPConn{c.client, c.client, c.server} {
+		_, err := w.Write(hello)
+		require.NoError(t, err)
+	}
+	c.Close()
+
+	_, hellos := readCloses(t, events, clientID, serverID)
+	require.Len(t, hellos[clientID], 1, "a client reports its first send only")
+	assert.Empty(t, hellos[serverID], "a server reports no sends")
+
+	captured := hellos[clientID][0].Data
+	assert.Equal(t, hello[:min(len(hello), len(BpfConnClientHelloEventT{}.Data))], captured)
+	name, ok := connevents.ServerNameFromClientHello(captured)
+	require.True(t, ok)
+	assert.Equal(t, "sni.test.example", name)
+}
+
+func TestTracerSkipsAFirstSendThatIsNoClientHello(t *testing.T) {
+	tr := newTestTracer(t)
+	events := newEventsReader(t, tr)
+
+	var c *conn
+	testNetNS(t, func() {
+		l := listen(t)
+		t.Cleanup(func() { l.Close() })
+		c = dial(t, l)
+	})
+	clientID, serverID := socketIDs(t, tr, c)
+
+	c.exchange(t)
+	c.Close()
+
+	_, hellos := readCloses(t, events, clientID, serverID)
+	assert.Empty(t, hellos)
 }
