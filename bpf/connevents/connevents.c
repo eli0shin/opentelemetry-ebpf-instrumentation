@@ -1,0 +1,335 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build obi_bpf_ignore
+
+// Connection events: per-socket storage for every TCP connection the agent
+// reports, filled at the handshake or by a startup walk over the sockets that
+// were already open, read at each checkpoint by an iterator over the storage,
+// and reported once more when the socket closes.
+
+#include <bpfcore/vmlinux.h>
+#include <bpfcore/bpf_helpers.h>
+#include <bpfcore/bpf_core_read.h>
+#include <bpfcore/bpf_endian.h>
+
+#include <common/connection_info.h>
+#include <common/pin_internal.h>
+#include <common/protocol_defs.h>
+#include <common/sockaddr.h>
+
+#include <connevents/types.h>
+
+#include <logger/bpf_dbg.h>
+
+#include <netolly/listeners.h>
+
+#ifndef ECONNRESET
+#define ECONNRESET 104
+#endif
+#ifndef ETIMEDOUT
+#define ETIMEDOUT 110
+#endif
+
+char __license[] SEC("license") = "Dual MIT/GPL";
+
+// Force these into the ELF so bpf2go generates their Go types and constants
+const conn_record_t *unused_conn_record __attribute__((unused));
+const enum conn_role *unused_conn_role __attribute__((unused));
+const enum conn_role_source *unused_conn_role_source __attribute__((unused));
+const enum conn_close_reason *unused_conn_close_reason __attribute__((unused));
+
+struct {
+    __uint(type, BPF_MAP_TYPE_SK_STORAGE);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, int);
+    __type(value, conn_state_t);
+    __uint(pinning, OBI_PIN_INTERNAL);
+} conn_states SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 1 << 20);
+    __uint(pinning, OBI_PIN_INTERNAL);
+} conn_closes SEC(".maps");
+
+static const u8 ipv6_loopback[IP_V6_ADDR_LEN] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+
+enum { k_ipv4_loopback_first_octet = 127 };
+
+static __always_inline bool addr_is_loopback(const u8 addr[IP_V6_ADDR_LEN]) {
+    if (__builtin_memcmp(addr, ip4ip6_prefix, sizeof(ip4ip6_prefix)) == 0) {
+        return addr[sizeof(ip4ip6_prefix)] == k_ipv4_loopback_first_octet;
+    }
+    return __builtin_memcmp(addr, ipv6_loopback, IP_V6_ADDR_LEN) == 0;
+}
+
+// The agent never reports loopback connections, nor connections whose two
+// ends share an address (a pod connecting to its own IP).
+static __always_inline bool conn_is_local(const connection_info_t *conn) {
+    return addr_is_loopback(conn->s_addr) || addr_is_loopback(conn->d_addr) ||
+           __builtin_memcmp(conn->s_addr, conn->d_addr, IP_V6_ADDR_LEN) == 0;
+}
+
+// Reads both ends of sk. The local port comes from inet_sport because closing
+// a socket releases its port, zeroing skc_num, before the TCP_CLOSE tracepoint
+// fires.
+static __always_inline bool read_conn(const struct sock *sk, connection_info_t *conn) {
+    if (!parse_sock_info((struct sock *)sk, conn)) {
+        return false;
+    }
+    conn->s_port = bpf_ntohs(BPF_CORE_READ((const struct inet_sock *)sk, inet_sport));
+    return true;
+}
+
+static __always_inline bool sock_is_tcp(const struct sock *sk) {
+    return BPF_CORE_READ(sk, sk_protocol) == IPPROTO_TCP;
+}
+
+static __always_inline u32 sock_netns(const struct sock *sk) {
+    return BPF_CORE_READ(sk, __sk_common.skc_net.net, ns.inum);
+}
+
+static __always_inline u64 sat_dec(const u64 v) {
+    return v > 0 ? v - 1 : 0;
+}
+
+// Whether the socket in state has queued its own FIN.
+static __always_inline bool fin_queued(const int state) {
+    switch (state) {
+    case TCP_FIN_WAIT1:
+    case TCP_FIN_WAIT2:
+    case TCP_CLOSING:
+    case TCP_LAST_ACK:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Whether the socket received its peer's FIN. A local close() sets
+// RCV_SHUTDOWN without one; only tcp_fin sets SOCK_DONE.
+static __always_inline bool fin_received(const struct sock *sk) {
+    const u64 flags = BPF_CORE_READ(sk, __sk_common.skc_flags);
+    return flags & (1UL << bpf_core_enum_value(enum sock_flags, SOCK_DONE));
+}
+
+// bytes_acked and bytes_received count sequence numbers, not payload. An
+// active opener's SYN is in its bytes_acked. A FIN is in its sender's
+// bytes_acked once acknowledged, and in its receiver's bytes_received. state
+// is the socket's TCP state, or the state it closed from.
+static __always_inline void
+read_payload_bytes(conn_record_t *rec, const struct sock *sk, const int state) {
+    const struct tcp_sock *tp = (const struct tcp_sock *)sk;
+
+    u64 acked = BPF_CORE_READ(tp, bytes_acked);
+    if (rec->role == conn_role_client) {
+        acked = sat_dec(acked);
+    }
+    if (fin_queued(state) && BPF_CORE_READ(tp, snd_una) == BPF_CORE_READ(tp, write_seq)) {
+        acked = sat_dec(acked);
+    }
+
+    u64 received = BPF_CORE_READ(tp, bytes_received);
+    if (fin_received(sk)) {
+        received = sat_dec(received);
+    }
+
+    rec->bytes_acked = acked;
+    rec->bytes_received = received;
+}
+
+static __always_inline void
+fill_record(conn_record_t *rec, struct sock *sk, const conn_state_t *st, const int state) {
+    rec->id = bpf_get_socket_cookie(sk);
+    rec->opened_ns = st->opened_ns;
+    read_conn(sk, &rec->conn);
+    rec->netns = sock_netns(sk);
+    rec->role = st->role;
+    rec->role_source = st->role_source;
+    read_payload_bytes(rec, sk, state);
+}
+
+static __always_inline u8 close_reason(const struct sock *sk) {
+    switch (BPF_CORE_READ(sk, sk_err)) {
+    case 0:
+        return conn_close_reason_normal;
+    case ECONNRESET:
+        return conn_close_reason_reset;
+    case ETIMEDOUT:
+        return conn_close_reason_timed_out;
+    default:
+        return conn_close_reason_other;
+    }
+}
+
+static __always_inline void track_handshake(struct sock *sk, const u8 role) {
+    connection_info_t conn = {};
+    if (!read_conn(sk, &conn) || conn_is_local(&conn)) {
+        return;
+    }
+
+    conn_state_t *const st =
+        bpf_sk_storage_get(&conn_states, sk, NULL, BPF_SK_STORAGE_GET_F_CREATE);
+    if (!st) {
+        return;
+    }
+
+    st->opened_ns = bpf_ktime_get_ns();
+    st->role = role;
+    st->role_source = conn_role_source_handshake;
+}
+
+static __always_inline void report_close(struct sock *sk, const int oldstate) {
+    const conn_state_t *const st = bpf_sk_storage_get(&conn_states, sk, NULL, 0);
+    if (!st) {
+        return;
+    }
+
+    conn_record_t *const rec = bpf_ringbuf_reserve(&conn_closes, sizeof(*rec), 0);
+    if (rec) {
+        __builtin_memset(rec, 0, sizeof(*rec));
+        fill_record(rec, sk, st, oldstate);
+        rec->closed_ns = bpf_ktime_get_ns();
+        rec->close_reason = close_reason(sk);
+        bpf_ringbuf_submit(rec, 0);
+    }
+
+    bpf_sk_storage_delete(&conn_states, sk);
+}
+
+// A BTF tracepoint, which needs no tracefs, so it attaches where tracefs isn't
+// mounted. Its arguments are those of trace_inet_sock_set_state(const struct
+// sock *sk, const int oldstate, const int newstate).
+SEC("tp_btf/inet_sock_set_state")
+int obi_connevents_tp_inet_sock_set_state(const u64 *ctx) {
+    struct sock *const sk = (struct sock *)ctx[0];
+    const int oldstate = (int)ctx[1];
+    const int newstate = (int)ctx[2];
+
+    if (!sock_is_tcp(sk)) {
+        return 0;
+    }
+
+    if (newstate == TCP_ESTABLISHED && oldstate == TCP_SYN_SENT) {
+        track_handshake(sk, conn_role_client);
+    } else if (newstate == TCP_ESTABLISHED && oldstate == TCP_SYN_RECV) {
+        track_handshake(sk, conn_role_server);
+    } else if (newstate == TCP_CLOSE) {
+        report_close(sk, oldstate);
+    }
+
+    return 0;
+}
+
+// The startup walk. Both iterators run a listener pass over every socket
+// first, then an established pass that gives each established connection
+// without storage its storage and its role from the listener rule.
+
+static __always_inline void set_owner(conn_owner_t *owner, struct task_struct *task) {
+    owner->pid = BPF_CORE_READ(task, tgid);
+    owner->cgroup_id = BPF_CORE_READ(task, cgroups, dfl_cgrp, kn, id);
+    BPF_CORE_READ_STR_INTO(&owner->comm, task, comm);
+}
+
+static __always_inline void walk_established(struct sock *sk, struct task_struct *task) {
+    if (BPF_CORE_READ(sk, __sk_common.skc_state) != TCP_ESTABLISHED) {
+        return;
+    }
+
+    conn_state_t *st = bpf_sk_storage_get(&conn_states, sk, NULL, 0);
+    if (st) {
+        // The tracepoint saw its handshake and keeps its role.
+        if (task && st->owner.pid == 0) {
+            set_owner(&st->owner, task);
+        }
+        return;
+    }
+
+    connection_info_t conn = {};
+    if (!read_conn(sk, &conn) || conn_is_local(&conn)) {
+        return;
+    }
+
+    st = bpf_sk_storage_get(&conn_states, sk, NULL, BPF_SK_STORAGE_GET_F_CREATE);
+    if (!st) {
+        return;
+    }
+
+    st->role = listeners_has_local_end(&sk->__sk_common) ? conn_role_server : conn_role_client;
+    st->role_source = conn_role_source_listener;
+
+    if (task) {
+        set_owner(&st->owner, task);
+    }
+}
+
+static __always_inline struct sock *stream_sock_from_file(struct file *file) {
+    if (!file) {
+        return NULL;
+    }
+
+    struct socket *const sock = bpf_sock_from_file(file);
+    if (!sock || sock->type != SOCK_STREAM) {
+        return NULL;
+    }
+
+    return sock->sk;
+}
+
+// Walks every open file of every task in the agent's PID namespace, which
+// reaches sockets in every network namespace.
+SEC("iter/task_file")
+int obi_connevents_iter_task_listeners(struct bpf_iter__task_file *ctx) {
+    struct sock *const sk = stream_sock_from_file(ctx->file);
+    if (sk && listener_protocol_is_tcp(BPF_CORE_READ(sk, sk_protocol))) {
+        listeners_record(&sk->__sk_common);
+    }
+    return 0;
+}
+
+SEC("iter/task_file")
+int obi_connevents_iter_task_established(struct bpf_iter__task_file *ctx) {
+    struct sock *const sk = stream_sock_from_file(ctx->file);
+    if (sk && sock_is_tcp(sk)) {
+        walk_established(sk, ctx->task);
+    }
+    return 0;
+}
+
+// Walks the TCP sockets of the agent's own network namespace, including those
+// no process holds, such as kernel NFS.
+SEC("iter/tcp")
+int obi_connevents_iter_tcp_listeners(struct bpf_iter__tcp *ctx) {
+    struct sock_common *const skc = ctx->sk_common;
+    if (skc) {
+        listeners_record(skc);
+    }
+    return 0;
+}
+
+SEC("iter/tcp")
+int obi_connevents_iter_tcp_established(struct bpf_iter__tcp *ctx) {
+    struct sock_common *const skc = ctx->sk_common;
+    if (skc) {
+        walk_established((struct sock *)skc, NULL);
+    }
+    return 0;
+}
+
+// The checkpoint: one conn_record_t per socket with storage, in every network
+// namespace.
+SEC("iter/bpf_sk_storage_map")
+int obi_connevents_iter_checkpoint(struct bpf_iter__bpf_sk_storage_map *ctx) {
+    struct sock *const sk = ctx->sk;
+    const conn_state_t *const st = ctx->value;
+    if (!sk || !st) {
+        return 0;
+    }
+
+    conn_record_t rec = {};
+    fill_record(&rec, sk, st, BPF_CORE_READ(sk, __sk_common.skc_state));
+    bpf_seq_write(ctx->meta->seq, &rec, sizeof(rec));
+
+    return 0;
+}

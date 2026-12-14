@@ -74,6 +74,28 @@ func BuildMetricsReceiver() receiver.CreateMetricsFunc {
 	}
 }
 
+func BuildLogsReceiver() receiver.CreateLogsFunc {
+	return func(_ context.Context,
+		rs receiver.Settings,
+		baseCfg component.Config,
+		nextConsumer consumer.Logs,
+	) (receiver.Logs, error) {
+		initLogger(rs)
+
+		cfg, ok := runtimeConfig(baseCfg)
+		if !ok {
+			return nil, errInvalidConfig
+		}
+		cfg.ConnectionEvents.LogsExport = logsExport(nextConsumer)
+
+		v2 := false
+		if receiverCfg, ok := baseCfg.(*receiverConfig); ok {
+			v2 = receiverCfg.v2
+		}
+		return internal.NewController(rs.ID, cfg, v2)
+	}
+}
+
 func defaultConfig() component.Config {
 	return &receiverConfig{runtime: defaultRuntimeConfig()}
 }

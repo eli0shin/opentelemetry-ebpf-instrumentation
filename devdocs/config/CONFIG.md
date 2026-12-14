@@ -17,6 +17,7 @@ Generated from [`config-schema.json`](config-schema.json).
 - [Top-Level Properties](#top-level-properties)
 - [`attributes`](#attributes)
 - [`cloud_metadata`](#cloud-metadata)
+- [`connection_events`](#connection-events)
 - [`discovery`](#discovery)
 - [`dotnet_runtime_metrics`](#dotnet-runtime-metrics)
 - [`ebpf`](#ebpf)
@@ -145,6 +146,17 @@ Route53MetadataConfig maps A/AAAA records to fully qualified names. Aliases, CNA
 |---|---|---|---|---|---|---|
 | `cloud_metadata.route53.hosted_zone_ids` | `string`[] | `OTEL_EBPF_NAME_RESOLVER_ROUTE53_HOSTED_ZONE_IDS` |  |  |  | Restricts discovery to these hosted zones. Required when route53 is enabled. |
 | `cloud_metadata.route53.refresh_interval` | `duration` | `OTEL_EBPF_NAME_RESOLVER_ROUTE53_REFRESH_INTERVAL` | `5m` | `30s`, `5m`, `1ms`, etc |  | Controls Route53 polling independently of other cloud sources. |
+
+## `connection_events`
+
+ConnectionEventsConfig enables TCP connection events: an opened record, a checkpoint record every interval while bytes move or every heartbeat while idle, and a closed record for each connection alive at a checkpoint, plus a summary per interval of the connections that opened and closed in between. The records are sent as logs through the OBI Collector receiver's logs pipeline, and decorated from the same network.cidrs and Kubernetes metadata as the network flows.
+
+| YAML Path | Type | Env Var | Default | Values | Deprecated | Description |
+|---|---|---|---|---|---|---|
+| `connection_events.checkpoint_interval` | `duration` | `OTEL_EBPF_CONNECTION_EVENTS_CHECKPOINT_INTERVAL` | `1m` | `30s`, `5m`, `1ms`, etc |  | Sets how often each open connection's bytes are read, and how often summaries are sent. |
+| `connection_events.enable` | `boolean` | `OTEL_EBPF_CONNECTION_EVENTS_ENABLE` | `false` |  |  |  |
+| `connection_events.idle_heartbeat` | `duration` | `OTEL_EBPF_CONNECTION_EVENTS_IDLE_HEARTBEAT` | `5m` | `30s`, `5m`, `1ms`, etc |  | Sets how often an idle connection is reported anyway, so it appears in every window that long. |
+| `connection_events.print_events` | `boolean` | `OTEL_EBPF_CONNECTION_EVENTS_PRINT_EVENTS` | `false` |  |  | Writes each record to the standard output. |
 
 ## `discovery`
 

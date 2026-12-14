@@ -203,6 +203,11 @@ func checkCapabilitiesForSetOptions(config *Config, caps *helpers.OSCapabilities
 		testAndSet(caps, capError, unix.CAP_PERFMON)
 		testAndSet(caps, capError, unix.CAP_NET_RAW)
 	}
+
+	// Tracing programs: a BTF tracepoint and BPF iterators.
+	if config.Enabled(FeatureConnectionEvents) {
+		testAndSet(caps, capError, unix.CAP_PERFMON)
+	}
 }
 
 func CheckOSCapabilities(config *Config) error {

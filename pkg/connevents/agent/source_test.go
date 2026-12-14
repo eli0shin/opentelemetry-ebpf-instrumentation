@@ -1,0 +1,125 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+import (
+	"context"
+	"errors"
+	"net"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"go.opentelemetry.io/obi/pkg/internal/connevents"
+	"go.opentelemetry.io/obi/pkg/internal/pipe"
+	"go.opentelemetry.io/obi/pkg/internal/testutil"
+	"go.opentelemetry.io/obi/pkg/pipe/msg"
+)
+
+const (
+	testInterval = 50 * time.Millisecond
+	testTimeout  = 5 * time.Second
+)
+
+func testSocket(id uint64) connevents.Socket {
+	return connevents.Socket{
+		ID:         id,
+		Role:       connevents.RoleClient,
+		RoleSource: connevents.RoleSourceHandshake,
+		LocalAddr:  pipe.IPAddr(net.ParseIP("10.0.0.1").To16()),
+		RemoteAddr: pipe.IPAddr(net.ParseIP("10.0.0.2").To16()),
+		LocalPort:  40000,
+		RemotePort: 443,
+		OpenedAt:   time.Now(),
+		BytesAcked: 10,
+	}
+}
+
+func closed(s connevents.Socket) connevents.Socket {
+	s.ClosedAt = time.Now()
+	s.CloseReason = connevents.CloseReasonNormal
+	return s
+}
+
+func startSource(t *testing.T, checkpoint func() ([]connevents.Socket, error)) (chan<- connevents.Socket, <-chan []*connevents.Record) {
+	t.Helper()
+	closes := make(chan connevents.Socket)
+	out := msg.NewQueue[[]*connevents.Record](msg.ChannelBufferLen(10))
+	records := out.Subscribe()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	src := &source{
+		interval:   testInterval,
+		tracker:    connevents.NewTracker(time.Now(), testInterval, 5*testInterval),
+		checkpoint: checkpoint,
+		closes:     closes,
+		out:        out,
+	}
+	done := make(chan struct{})
+	go func() {
+		src.run(ctx)
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		testutil.ReadChannel(t, done, testTimeout)
+	})
+	return closes, records
+}
+
+func TestSourceOpensConnectionsAtStartupAndClosesThem(t *testing.T) {
+	alive := []connevents.Socket{testSocket(1)}
+	closes, records := startSource(t, func() ([]connevents.Socket, error) { return alive, nil })
+
+	opened := testutil.ReadChannel(t, records, testTimeout)
+	require.Len(t, opened, 1)
+	assert.Equal(t, connevents.EventOpened, opened[0].Event)
+
+	closes <- closed(testSocket(1))
+
+	for {
+		batch := testutil.ReadChannel(t, records, testTimeout)
+		require.Len(t, batch, 1)
+		if batch[0].Event == connevents.EventClosed {
+			assert.Equal(t, uint64(1), batch[0].ID)
+			return
+		}
+		assert.Equal(t, connevents.EventCheckpoint, batch[0].Event, "only heartbeats come before the close")
+	}
+}
+
+func TestSourceSendsFoldedConnectionsAtTheNextCheckpoint(t *testing.T) {
+	closes, records := startSource(t, func() ([]connevents.Socket, error) { return nil, nil })
+
+	closes <- closed(testSocket(1))
+	closes <- closed(testSocket(2))
+
+	summary := testutil.ReadChannel(t, records, testTimeout)
+	require.Len(t, summary, 1)
+	assert.Equal(t, connevents.EventSummary, summary[0].Event)
+	assert.Equal(t, uint64(2), summary[0].Count)
+}
+
+func TestSourceKeepsCheckpointingAfterAFailedCheckpoint(t *testing.T) {
+	var calls atomic.Int32
+	_, records := startSource(t, func() ([]connevents.Socket, error) {
+		if calls.Add(1) == 1 {
+			return nil, errors.New("iterator failed")
+		}
+		return []connevents.Socket{testSocket(1)}, nil
+	})
+
+	opened := testutil.ReadChannel(t, records, testTimeout)
+	require.Len(t, opened, 1)
+	assert.Equal(t, connevents.EventOpened, opened[0].Event)
+}
+
+func TestUntilNextTickAlignsToTheInterval(t *testing.T) {
+	now := time.Date(2026, 12, 14, 10, 0, 42, 0, time.UTC)
+	assert.Equal(t, 18*time.Second, untilNextTick(now, time.Minute))
+	assert.Equal(t, time.Minute, untilNextTick(now.Truncate(time.Minute), time.Minute))
+}

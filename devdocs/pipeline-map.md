@@ -13,6 +13,7 @@ Check the in-code documentation for more information about each symbol.
 - [Application instrumentation pipeline](#application-instrumentation-pipeline)
 - [Network metrics pipeline](#network-metrics-pipeline)
 - [Stat metrics pipeline](#stat-metrics-pipeline)
+- [Connection events pipeline](#connection-events-pipeline)
 
 ## Application instrumentation pipeline
 
@@ -113,4 +114,24 @@ flowchart TD
     FLTR(Attributes<br/>filter):::optional --> OTEL(OpenTelemetry<br/>metrics<br/>export):::optional
     FLTR --> PROM(Prometheus<br/>metrics<br/>export):::optional
     FLTR --> StatPrinter(Stat Printer):::optional
+```
+
+## Connection events pipeline
+
+Enabled by `connection_events`. The source keeps one `connevents.Tracker`: every checkpoint
+interval it reads the open connections with the eBPF storage iterator, and it takes each closed
+connection from the ring buffer. It sends opened, checkpoint, closed and summary records, which
+leave as logs through the OBI Collector receiver.
+
+```mermaid
+flowchart TD
+    classDef optional stroke-dasharray: 3 3;
+    IT(eBPF<br/>Storage Iterator) --> SRC
+    RT(eBPF<br/>Ringbuf of closes) --> SRC
+    SRC(Connection events<br/>source) --> K8S
+    KIN(Kube informer):::optional --> KSTORE
+    KSTORE(Kube Store):::optional --> K8S
+    K8S(Kubernetes<br/>decorator):::optional --> CIDRS
+    CIDRS(CIDRs<br/>redecorator):::optional --> LOGS(OpenTelemetry<br/>logs<br/>export):::optional
+    CIDRS --> EventPrinter(Event Printer):::optional
 ```

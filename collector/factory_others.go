@@ -32,6 +32,16 @@ func BuildTracesReceiver() receiver.CreateTracesFunc {
 	}
 }
 
+func BuildLogsReceiver() receiver.CreateLogsFunc {
+	return func(_ context.Context,
+		_ receiver.Settings,
+		_ component.Config,
+		_ consumer.Logs,
+	) (receiver.Logs, error) {
+		return nil, errUnsupportedPlatform
+	}
+}
+
 func BuildMetricsReceiver() receiver.CreateMetricsFunc {
 	return func(_ context.Context,
 		_ receiver.Settings,

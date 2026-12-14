@@ -1,0 +1,283 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package connevents
+
+import (
+	"net"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"go.opentelemetry.io/obi/pkg/internal/pipe"
+)
+
+var (
+	start     = time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	interval  = time.Minute
+	heartbeat = 5 * time.Minute
+)
+
+func ip(s string) pipe.IPAddr {
+	return pipe.IPAddr(net.ParseIP(s).To16())
+}
+
+func tickAt(n int) time.Time {
+	return start.Add(time.Duration(n) * interval)
+}
+
+// clientSocket is a client's socket of a connection to 10.0.0.2:443.
+func clientSocket(id uint64, sent, received uint64) Socket {
+	return Socket{
+		ID:            id,
+		Role:          RoleClient,
+		RoleSource:    RoleSourceHandshake,
+		LocalAddr:     ip("10.0.0.1"),
+		RemoteAddr:    ip("10.0.0.2"),
+		LocalPort:     40000,
+		RemotePort:    443,
+		NetNS:         4026531840,
+		OpenedAt:      start.Add(10 * time.Second),
+		BytesAcked:    sent,
+		BytesReceived: received,
+	}
+}
+
+// serverSocket is a server's socket at 10.0.0.2:443, reached from 10.0.0.1.
+func serverSocket(id uint64, sent, received uint64) Socket {
+	return Socket{
+		ID:            id,
+		Role:          RoleServer,
+		RoleSource:    RoleSourceHandshake,
+		LocalAddr:     ip("10.0.0.2"),
+		RemoteAddr:    ip("10.0.0.1"),
+		LocalPort:     443,
+		RemotePort:    40000,
+		OpenedAt:      start.Add(10 * time.Second),
+		BytesAcked:    sent,
+		BytesReceived: received,
+	}
+}
+
+func closedAt(s Socket, at time.Time, reason CloseReason) *Socket {
+	s.ClosedAt = at
+	s.CloseReason = reason
+	return &s
+}
+
+func TestFirstCheckpointOpensAConnectionWithItsBytesSinceTheHandshake(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+
+	records := tr.Tick(tickAt(1), []Socket{clientSocket(1, 100, 200)})
+
+	require.Len(t, records, 1)
+	r := records[0]
+	assert.Equal(t, EventOpened, r.Event)
+	assert.Equal(t, tickAt(1), r.Time)
+	assert.Equal(t, uint64(1), r.ID)
+	assert.Equal(t, RoleClient, r.Role)
+	assert.Equal(t, RoleSourceHandshake, r.RoleSource)
+	assert.False(t, r.Preexisting)
+	assert.Equal(t, start.Add(10*time.Second), r.OpenedAt)
+	assert.Equal(t, Bytes{Delta: 100, Total: 100}, r.FromClient)
+	assert.Equal(t, Bytes{Delta: 200, Total: 200}, r.FromServer)
+
+	assert.Equal(t, "10.0.0.1", r.Attrs.SrcAddr.IP().String(), "the client is the source")
+	assert.Equal(t, uint16(40000), r.Attrs.SrcPort)
+	assert.Equal(t, "10.0.0.2", r.Attrs.DstAddr.IP().String(), "the server is the destination")
+	assert.Equal(t, uint16(443), r.Attrs.DstPort)
+}
+
+func TestServerSocketStatesBytesFromTheConnectionsPointOfView(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+
+	records := tr.Tick(tickAt(1), []Socket{serverSocket(1, 300, 50)})
+
+	require.Len(t, records, 1)
+	r := records[0]
+	assert.Equal(t, RoleServer, r.Role)
+	assert.Equal(t, Bytes{Delta: 50, Total: 50}, r.FromClient)
+	assert.Equal(t, Bytes{Delta: 300, Total: 300}, r.FromServer)
+	assert.Equal(t, "10.0.0.1", r.Attrs.SrcAddr.IP().String())
+	assert.Equal(t, uint16(40000), r.Attrs.SrcPort)
+	assert.Equal(t, "10.0.0.2", r.Attrs.DstAddr.IP().String())
+	assert.Equal(t, uint16(443), r.Attrs.DstPort)
+}
+
+func TestConnectionOpenAtStartupOpensWithZeroDeltas(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	s := clientSocket(1, 5000, 7000)
+	s.RoleSource = RoleSourceListener
+	s.OpenedAt = time.Time{}
+
+	records := tr.Tick(start, []Socket{s})
+
+	require.Len(t, records, 1)
+	r := records[0]
+	assert.Equal(t, EventOpened, r.Event)
+	assert.True(t, r.Preexisting)
+	assert.Equal(t, RoleSourceListener, r.RoleSource)
+	assert.Equal(t, start, r.OpenedAt, "opened at the agent's start")
+	assert.Equal(t, Bytes{Delta: 0, Total: 5000}, r.FromClient)
+	assert.Equal(t, Bytes{Delta: 0, Total: 7000}, r.FromServer)
+}
+
+func TestCheckpointCarriesBytesSincePreviousRecord(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	tr.Tick(tickAt(1), []Socket{clientSocket(1, 100, 200)})
+
+	records := tr.Tick(tickAt(2), []Socket{clientSocket(1, 150, 260)})
+
+	require.Len(t, records, 1)
+	r := records[0]
+	assert.Equal(t, EventCheckpoint, r.Event)
+	assert.Equal(t, tickAt(2), r.Time)
+	assert.Equal(t, Bytes{Delta: 50, Total: 150}, r.FromClient)
+	assert.Equal(t, Bytes{Delta: 60, Total: 260}, r.FromServer)
+}
+
+func TestIdleConnectionSendsAHeartbeatEveryFiveMinutes(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	tr.Tick(tickAt(1), []Socket{clientSocket(1, 100, 200)})
+
+	for n := 2; n <= 5; n++ {
+		assert.Empty(t, tr.Tick(tickAt(n), []Socket{clientSocket(1, 100, 200)}), "tick %d", n)
+	}
+
+	records := tr.Tick(tickAt(6), []Socket{clientSocket(1, 100, 200)})
+	require.Len(t, records, 1)
+	assert.Equal(t, EventCheckpoint, records[0].Event)
+	assert.Equal(t, Bytes{Delta: 0, Total: 100}, records[0].FromClient)
+
+	assert.Empty(t, tr.Tick(tickAt(7), []Socket{clientSocket(1, 100, 200)}), "the heartbeat restarts the idle count")
+}
+
+func TestMovingBytesRestartsTheIdleCount(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	tr.Tick(tickAt(1), []Socket{clientSocket(1, 100, 200)})
+	tr.Tick(tickAt(2), []Socket{clientSocket(1, 100, 200)})
+	tr.Tick(tickAt(3), []Socket{clientSocket(1, 100, 200)})
+	require.Len(t, tr.Tick(tickAt(4), []Socket{clientSocket(1, 101, 200)}), 1)
+
+	for n := 5; n <= 8; n++ {
+		assert.Empty(t, tr.Tick(tickAt(n), []Socket{clientSocket(1, 101, 200)}), "tick %d", n)
+	}
+	assert.Len(t, tr.Tick(tickAt(9), []Socket{clientSocket(1, 101, 200)}), 1)
+}
+
+func TestReportedConnectionClosesWithBytesSinceItsLastRecord(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	tr.Tick(tickAt(1), []Socket{clientSocket(1, 100, 200)})
+	tr.Tick(tickAt(2), []Socket{clientSocket(1, 150, 260)})
+
+	r := tr.Close(closedAt(clientSocket(1, 170, 300), tickAt(2).Add(30*time.Second), CloseReasonNormal))
+
+	require.NotNil(t, r)
+	assert.Equal(t, EventClosed, r.Event)
+	assert.Equal(t, tickAt(2).Add(30*time.Second), r.Time)
+	assert.Equal(t, Bytes{Delta: 20, Total: 170}, r.FromClient)
+	assert.Equal(t, Bytes{Delta: 40, Total: 300}, r.FromServer)
+	assert.Equal(t, 140*time.Second, r.Duration)
+	assert.Equal(t, CloseReasonNormal, r.CloseReason)
+
+	assert.Empty(t, tr.Tick(tickAt(3), nil), "a closed connection sends nothing more")
+}
+
+func TestShortConnectionsFoldIntoASummaryAtTheNextCheckpoint(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+
+	first := clientSocket(1, 10, 20)
+	first.OpenedAt = start.Add(5 * time.Second)
+	assert.Nil(t, tr.Close(closedAt(first, start.Add(7*time.Second), CloseReasonNormal)))
+
+	second := clientSocket(2, 30, 40)
+	second.LocalPort = 40001
+	second.OpenedAt = start.Add(20 * time.Second)
+	assert.Nil(t, tr.Close(closedAt(second, start.Add(25*time.Second), CloseReasonReset)))
+
+	other := clientSocket(3, 1, 1)
+	other.RemotePort = 80
+	assert.Nil(t, tr.Close(closedAt(other, start.Add(30*time.Second), CloseReasonNormal)))
+
+	records := tr.Tick(tickAt(1), nil)
+
+	require.Len(t, records, 2)
+	byPort := map[uint16]*Record{}
+	for _, r := range records {
+		byPort[r.Attrs.DstPort] = r
+	}
+
+	r := byPort[443]
+	require.NotNil(t, r)
+	assert.Equal(t, EventSummary, r.Event)
+	assert.Equal(t, tickAt(1), r.Time)
+	assert.Equal(t, RoleClient, r.Role)
+	assert.Equal(t, uint64(2), r.Count)
+	assert.Equal(t, uint64(1), r.ResetCount)
+	assert.Equal(t, 2*time.Second, r.DurationMin)
+	assert.Equal(t, 5*time.Second, r.DurationMax)
+	assert.Equal(t, 7*time.Second, r.DurationSum)
+	assert.Equal(t, Bytes{Delta: 40, Total: 40}, r.FromClient)
+	assert.Equal(t, Bytes{Delta: 60, Total: 60}, r.FromServer)
+	assert.Equal(t, "10.0.0.1", r.Attrs.SrcAddr.IP().String())
+	assert.Zero(t, r.Attrs.SrcPort, "a summary has no client port")
+	assert.Zero(t, r.ID)
+
+	assert.Equal(t, uint64(1), byPort[80].Count)
+
+	assert.Empty(t, tr.Tick(tickAt(2), nil), "summaries are sent once")
+}
+
+func TestSummaryGroupsTheTwoRolesApart(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	tr.Close(closedAt(clientSocket(1, 10, 20), start.Add(20*time.Second), CloseReasonNormal))
+	tr.Close(closedAt(serverSocket(2, 20, 10), start.Add(20*time.Second), CloseReasonNormal))
+
+	records := tr.Tick(tickAt(1), nil)
+
+	require.Len(t, records, 2)
+	assert.NotEqual(t, records[0].Role, records[1].Role)
+	for _, r := range records {
+		assert.Equal(t, Bytes{Delta: 10, Total: 10}, r.FromClient)
+		assert.Equal(t, Bytes{Delta: 20, Total: 20}, r.FromServer)
+	}
+}
+
+func TestConnectionMissingFromTwoCheckpointsIsForgotten(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	tr.Tick(tickAt(1), []Socket{clientSocket(1, 100, 200)})
+	tr.Tick(tickAt(2), nil)
+	tr.Tick(tickAt(3), nil)
+
+	assert.Nil(t, tr.Close(closedAt(clientSocket(1, 100, 200), tickAt(3), CloseReasonNormal)),
+		"its late close folds instead of closing a forgotten connection")
+}
+
+func TestConnectionMissingFromOneCheckpointStillCloses(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	tr.Tick(tickAt(1), []Socket{clientSocket(1, 100, 200)})
+	tr.Tick(tickAt(2), nil)
+
+	r := tr.Close(closedAt(clientSocket(1, 100, 200), tickAt(2), CloseReasonNormal))
+	require.NotNil(t, r)
+	assert.Equal(t, EventClosed, r.Event)
+}
+
+func TestConnectionOpenAtStartupThatClosesBeforeTheFirstCheckpointFoldsWithZeroDeltas(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	s := clientSocket(1, 5000, 7000)
+	s.RoleSource = RoleSourceListener
+	s.OpenedAt = time.Time{}
+
+	assert.Nil(t, tr.Close(closedAt(s, start.Add(10*time.Second), CloseReasonNormal)))
+	records := tr.Tick(tickAt(1), nil)
+
+	require.Len(t, records, 1)
+	r := records[0]
+	assert.Equal(t, EventSummary, r.Event)
+	assert.Equal(t, Bytes{Delta: 0, Total: 5000}, r.FromClient)
+	assert.Equal(t, Bytes{Delta: 0, Total: 7000}, r.FromServer)
+	assert.Equal(t, 10*time.Second, r.DurationSum, "it counts from the agent's start")
+}

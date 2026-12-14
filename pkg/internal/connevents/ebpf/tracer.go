@@ -1,0 +1,231 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build linux
+
+// Package ebpf loads the connection events BPF object, attaches it, and reads
+// the sockets it tracks.
+package ebpf // import "go.opentelemetry.io/obi/pkg/internal/connevents/ebpf"
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"sync"
+	"unsafe"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
+	"github.com/cilium/ebpf/rlimit"
+
+	"go.opentelemetry.io/obi/pkg/config"
+	"go.opentelemetry.io/obi/pkg/ebpf/timing"
+	"go.opentelemetry.io/obi/pkg/internal/connevents"
+	ebpfconvenience "go.opentelemetry.io/obi/pkg/internal/ebpf/convenience"
+	"go.opentelemetry.io/obi/pkg/internal/pipe"
+)
+
+// $BPF_CLANG and $BPF_CFLAGS are set by the Makefile.
+//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -type conn_record_t -type conn_role -type conn_role_source -type conn_close_reason -target $BPF_TARGETS Bpf ../../../../bpf/connevents/connevents.c -- -I../../../../bpf
+
+const recordSize = int(unsafe.Sizeof(BpfConnRecordT{}))
+
+func tlog() *slog.Logger {
+	return slog.With("component", "connevents.Tracer")
+}
+
+// Tracer owns the loaded BPF object and its links.
+type Tracer struct {
+	log        *slog.Logger
+	objects    BpfObjects
+	tracepoint link.Link
+	checkpoint *link.Iter
+}
+
+// NewTracer loads the BPF object, attaches the tracepoint, then walks the
+// sockets already open. The tracepoint attaches first, so no connection can
+// open between the walk and the tracepoint unseen.
+func NewTracer(cfg *config.EBPFTracer) (*Tracer, error) {
+	log := tlog()
+	if err := rlimit.RemoveMemlock(); err != nil {
+		log.Warn("can't remove mem lock. The agent could not be able to start eBPF programs", "error", err)
+	}
+
+	spec, err := LoadBpf()
+	if err != nil {
+		return nil, fmt.Errorf("loading BPF data: %w", err)
+	}
+	ebpfconvenience.SetupMapSizes(spec, cfg.MapsConfig.GlobalScaleFactor)
+
+	t := &Tracer{log: log}
+	if err := ebpfconvenience.LoadSpec(spec, &t.objects, map[string]any{
+		"g_bpf_debug": cfg.BpfDebug,
+	}, map[string]*ebpf.Map{}, &sync.Mutex{}, "", nil); err != nil {
+		return nil, fmt.Errorf("loading connection events eBPF spec: %w", err)
+	}
+
+	if err := t.attach(); err != nil {
+		t.Close()
+		return nil, err
+	}
+
+	return t, nil
+}
+
+func (t *Tracer) attach() error {
+	var err error
+	t.tracepoint, err = link.AttachTracing(link.TracingOptions{Program: t.objects.ObiConneventsTpInetSockSetState})
+	if err != nil {
+		return fmt.Errorf("attaching the inet_sock_set_state tracepoint: %w", err)
+	}
+
+	// Listener passes before established passes: the established passes take
+	// each socket's role from the listeners the first passes recorded.
+	for _, p := range []*ebpf.Program{
+		t.objects.ObiConneventsIterTaskListeners,
+		t.objects.ObiConneventsIterTcpListeners,
+		t.objects.ObiConneventsIterTaskEstablished,
+		t.objects.ObiConneventsIterTcpEstablished,
+	} {
+		if err := runIter(link.IterOptions{Program: p}); err != nil {
+			return fmt.Errorf("walking the open sockets with %s: %w", p, err)
+		}
+	}
+
+	t.checkpoint, err = link.AttachIter(link.IterOptions{
+		Program: t.objects.ObiConneventsIterCheckpoint,
+		Map:     t.objects.ConnStates,
+	})
+	if err != nil {
+		return fmt.Errorf("attaching the checkpoint iterator: %w", err)
+	}
+
+	return nil
+}
+
+func runIter(opts link.IterOptions) error {
+	it, err := link.AttachIter(opts)
+	if err != nil {
+		return fmt.Errorf("attaching: %w", err)
+	}
+	defer it.Close()
+
+	_, err = readIter(it)
+	return err
+}
+
+func readIter(it *link.Iter) ([]byte, error) {
+	rd, err := it.Open()
+	if err != nil {
+		return nil, fmt.Errorf("opening: %w", err)
+	}
+	defer rd.Close()
+
+	out, err := io.ReadAll(rd)
+	if err != nil {
+		return nil, fmt.Errorf("reading: %w", err)
+	}
+	return out, nil
+}
+
+// ClosesMap is the ring buffer of closed connections.
+func (t *Tracer) ClosesMap() *ebpf.Map {
+	return t.objects.ConnCloses
+}
+
+// Checkpoint returns every connection the agent tracks, with its current byte
+// counters.
+func (t *Tracer) Checkpoint() ([]connevents.Socket, error) {
+	out, err := readIter(t.checkpoint)
+	if err != nil {
+		return nil, fmt.Errorf("checkpoint iterator: %w", err)
+	}
+	if len(out)%recordSize != 0 {
+		return nil, fmt.Errorf("checkpoint iterator wrote %d bytes, not a multiple of %d", len(out), recordSize)
+	}
+
+	sockets := make([]connevents.Socket, 0, len(out)/recordSize)
+	for off := 0; off < len(out); off += recordSize {
+		s, err := ParseRecord(out[off : off+recordSize])
+		if err != nil {
+			return nil, err
+		}
+		sockets = append(sockets, s)
+	}
+	return sockets, nil
+}
+
+// Close detaches the programs and releases the BPF object.
+func (t *Tracer) Close() error {
+	var errs []error
+	if t.checkpoint != nil {
+		errs = append(errs, t.checkpoint.Close())
+	}
+	if t.tracepoint != nil {
+		errs = append(errs, t.tracepoint.Close())
+	}
+	errs = append(errs, t.objects.Close())
+	return errors.Join(errs...)
+}
+
+// ParseRecord reads one conn_record_t, as the checkpoint iterator writes it
+// and the close handler sends it.
+func ParseRecord(raw []byte) (connevents.Socket, error) {
+	if len(raw) < recordSize {
+		return connevents.Socket{}, fmt.Errorf("connection record is %d bytes, want %d", len(raw), recordSize)
+	}
+	rec := (*BpfConnRecordT)(unsafe.Pointer(unsafe.SliceData(raw)))
+
+	s := connevents.Socket{
+		ID:            rec.Id,
+		Role:          role(rec.Role),
+		RoleSource:    roleSource(rec.RoleSource),
+		LocalAddr:     pipe.IPAddr(rec.Conn.S_addr),
+		RemoteAddr:    pipe.IPAddr(rec.Conn.D_addr),
+		LocalPort:     rec.Conn.S_port,
+		RemotePort:    rec.Conn.D_port,
+		NetNS:         rec.Netns,
+		BytesAcked:    rec.BytesAcked,
+		BytesReceived: rec.BytesReceived,
+		CloseReason:   closeReason(rec.CloseReason),
+	}
+	if rec.OpenedNs != 0 {
+		s.OpenedAt = timing.KernelTime(rec.OpenedNs)
+	}
+	if rec.ClosedNs != 0 {
+		s.ClosedAt = timing.KernelTime(rec.ClosedNs)
+	}
+	return s, nil
+}
+
+func role(r uint8) connevents.Role {
+	switch BpfConnRole(r) {
+	case BpfConnRoleConnRoleServer:
+		return connevents.RoleServer
+	default:
+		return connevents.RoleClient
+	}
+}
+
+func roleSource(r uint8) connevents.RoleSource {
+	switch BpfConnRoleSource(r) {
+	case BpfConnRoleSourceConnRoleSourceListener:
+		return connevents.RoleSourceListener
+	default:
+		return connevents.RoleSourceHandshake
+	}
+}
+
+func closeReason(r uint8) connevents.CloseReason {
+	switch BpfConnCloseReason(r) {
+	case BpfConnCloseReasonConnCloseReasonNormal:
+		return connevents.CloseReasonNormal
+	case BpfConnCloseReasonConnCloseReasonReset:
+		return connevents.CloseReasonReset
+	case BpfConnCloseReasonConnCloseReasonTimedOut:
+		return connevents.CloseReasonTimedOut
+	default:
+		return connevents.CloseReasonOther
+	}
+}

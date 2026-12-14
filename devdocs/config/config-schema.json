@@ -336,6 +336,47 @@
       "type": "object",
       "description": "CloudMetadataConfig configures overrides for detected cloud metadata."
     },
+    "ConnectionEventsConfig": {
+      "properties": {
+        "checkpoint_interval": {
+          "type": "string",
+          "pattern": "^[0-9]+(ms|s|m)$",
+          "description": "Sets how often each open connection's bytes are read, and how often summaries are sent.",
+          "default": "1m",
+          "examples": [
+            "30s",
+            "5m",
+            "1ms"
+          ],
+          "x-env-var": "OTEL_EBPF_CONNECTION_EVENTS_CHECKPOINT_INTERVAL"
+        },
+        "enable": {
+          "type": "boolean",
+          "default": false,
+          "x-env-var": "OTEL_EBPF_CONNECTION_EVENTS_ENABLE"
+        },
+        "idle_heartbeat": {
+          "type": "string",
+          "pattern": "^[0-9]+(ms|s|m)$",
+          "description": "Sets how often an idle connection is reported anyway, so it appears in every window that long.",
+          "default": "5m",
+          "examples": [
+            "30s",
+            "5m",
+            "1ms"
+          ],
+          "x-env-var": "OTEL_EBPF_CONNECTION_EVENTS_IDLE_HEARTBEAT"
+        },
+        "print_events": {
+          "type": "boolean",
+          "description": "Writes each record to the standard output.",
+          "default": false,
+          "x-env-var": "OTEL_EBPF_CONNECTION_EVENTS_PRINT_EVENTS"
+        }
+      },
+      "type": "object",
+      "description": "ConnectionEventsConfig enables TCP connection events: an opened record, a checkpoint record every interval while bytes move or every heartbeat while idle, and a closed record for each connection alive at a checkpoint, plus a summary per interval of the connections that opened and closed in between. The records are sent as logs through the OBI Collector receiver's logs pipeline, and decorated from the same network.cidrs and Kubernetes metadata as the network flows."
+    },
     "ContextPropagationMode": {
       "oneOf": [
         {
@@ -3279,6 +3320,9 @@
     },
     "cloud_metadata": {
       "$ref": "#/$defs/CloudMetadataConfig"
+    },
+    "connection_events": {
+      "$ref": "#/$defs/ConnectionEventsConfig"
     },
     "discovery": {
       "$ref": "#/$defs/DiscoveryConfig",

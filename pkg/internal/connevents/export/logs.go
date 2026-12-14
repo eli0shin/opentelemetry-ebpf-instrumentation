@@ -1,0 +1,119 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+// Package export sends connection event records out of the pipeline, as OTLP
+// logs and to the standard output.
+package export // import "go.opentelemetry.io/obi/pkg/internal/connevents/export"
+
+import (
+	"strconv"
+	"time"
+
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/plog"
+
+	attr "go.opentelemetry.io/obi/pkg/export/attributes/names"
+	"go.opentelemetry.io/obi/pkg/internal/connevents"
+	"go.opentelemetry.io/obi/pkg/internal/pipe"
+)
+
+const scopeName = "go.opentelemetry.io/obi/connevents"
+
+// The record's type. OpenObserve keeps the OTLP EventName field only for some
+// streams, so the attribute is the source of truth and EventName mirrors it.
+const attrEventName = "event.name"
+
+// decorations renames the metadata the shared decorators set on the source and
+// destination to the client and the server.
+var decorations = []struct {
+	from attr.Name
+	to   string
+}{
+	{from: attr.K8sClusterName, to: "k8s.cluster.name"},
+	{from: attr.SrcCIDR, to: "client.cidr"},
+	{from: attr.DstCIDR, to: "server.cidr"},
+	{from: attr.K8sSrcNamespace, to: "k8s.client.namespace"},
+	{from: attr.K8sSrcOwnerName, to: "k8s.client.owner.name"},
+	{from: attr.K8sSrcOwnerType, to: "k8s.client.owner.type"},
+	{from: attr.K8sSrcNodeName, to: "k8s.client.node.name"},
+	{from: attr.K8sDstNamespace, to: "k8s.server.namespace"},
+	{from: attr.K8sDstOwnerName, to: "k8s.server.owner.name"},
+	{from: attr.K8sDstOwnerType, to: "k8s.server.owner.type"},
+	{from: attr.K8sDstNodeName, to: "k8s.server.node.name"},
+}
+
+// Logs converts records to one OTLP log record each.
+func Logs(records []*connevents.Record) plog.Logs {
+	logs := plog.NewLogs()
+	scope := logs.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty()
+	scope.Scope().SetName(scopeName)
+
+	observed := pcommon.NewTimestampFromTime(time.Now())
+	for _, r := range records {
+		lr := scope.LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.NewTimestampFromTime(r.Time))
+		lr.SetObservedTimestamp(observed)
+		lr.SetEventName(string(r.Event))
+		putAttributes(lr.Attributes(), r)
+	}
+	return logs
+}
+
+func putAttributes(m pcommon.Map, r *connevents.Record) {
+	m.PutStr(attrEventName, string(r.Event))
+	m.PutStr("connection.role", r.Role.String())
+	m.PutStr("network.transport", "tcp")
+	m.PutStr("network.type", networkType(&r.Attrs.SrcAddr))
+
+	m.PutStr("client.address", r.Attrs.SrcAddr.IP().String())
+	m.PutStr("server.address", r.Attrs.DstAddr.IP().String())
+	m.PutInt("server.port", int64(r.Attrs.DstPort))
+
+	for _, d := range decorations {
+		if v, ok := r.Attrs.Metadata[d.from]; ok && v != "" {
+			m.PutStr(d.to, v)
+		}
+	}
+
+	m.PutInt("bytes.from_client.delta", int64(r.FromClient.Delta))
+	m.PutInt("bytes.from_client.total", int64(r.FromClient.Total))
+	m.PutInt("bytes.from_server.delta", int64(r.FromServer.Delta))
+	m.PutInt("bytes.from_server.total", int64(r.FromServer.Total))
+
+	if r.Event == connevents.EventSummary {
+		putSummary(m, r)
+		return
+	}
+	putIndividual(m, r)
+}
+
+func putIndividual(m pcommon.Map, r *connevents.Record) {
+	m.PutStr("connection.id", strconv.FormatUint(r.ID, 10))
+	m.PutStr("connection.role.source", r.RoleSource.String())
+	m.PutInt("client.port", int64(r.Attrs.SrcPort))
+	m.PutInt("network.namespace", int64(r.NetNS))
+
+	switch r.Event {
+	case connevents.EventOpened:
+		m.PutStr("connection.opened_at", r.OpenedAt.UTC().Format(time.RFC3339Nano))
+		m.PutBool("connection.preexisting", r.Preexisting)
+	case connevents.EventClosed:
+		m.PutDouble("connection.duration", r.Duration.Seconds())
+		m.PutStr("connection.close.reason", r.CloseReason.String())
+	}
+}
+
+func putSummary(m pcommon.Map, r *connevents.Record) {
+	m.PutInt("connection.count", int64(r.Count))
+	m.PutDouble("connection.duration.min", r.DurationMin.Seconds())
+	m.PutDouble("connection.duration.max", r.DurationMax.Seconds())
+	m.PutDouble("connection.duration.sum", r.DurationSum.Seconds())
+	m.PutInt("connection.reset.count", int64(r.ResetCount))
+}
+
+func networkType(a *pipe.IPAddr) string {
+	if a.IP().To4() != nil {
+		return "ipv4"
+	}
+	return "ipv6"
+}

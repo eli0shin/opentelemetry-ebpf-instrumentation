@@ -1,0 +1,65 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build obi_bpf_ignore
+
+#pragma once
+
+#include <bpfcore/vmlinux.h>
+
+#include <common/connection_info.h>
+
+// The Go constants in pkg/internal/connevents/ebpf are derived from these enums.
+
+enum conn_role : u8 {
+    conn_role_client = 1,
+    conn_role_server = 2,
+};
+
+// How the role was decided: the agent saw the handshake, or the connection was
+// open when the agent started and the listener rule decided it.
+enum conn_role_source : u8 {
+    conn_role_source_handshake = 1,
+    conn_role_source_listener = 2,
+};
+
+enum conn_close_reason : u8 {
+    conn_close_reason_normal = 1,
+    conn_close_reason_reset = 2,
+    conn_close_reason_timed_out = 3,
+    conn_close_reason_other = 4,
+};
+
+// The process holding the socket. Only the startup walk records it.
+typedef struct conn_owner {
+    u64 cgroup_id;
+    u32 pid;
+    unsigned char comm[sizeof(((struct task_struct *)0)->comm)];
+    u8 _pad[4];
+} conn_owner_t;
+
+// Per-socket storage for every connection the agent reports.
+typedef struct conn_state {
+    // bpf_ktime_get_ns() at the handshake; 0 for a connection open at startup
+    u64 opened_ns;
+    conn_owner_t owner;
+    u8 role;        // enum conn_role
+    u8 role_source; // enum conn_role_source
+    u8 _pad[6];
+} conn_state_t;
+
+// One connection, as the storage iterator writes it at each checkpoint and as
+// the close handler sends it when the socket closes.
+typedef struct conn_record {
+    u64 id; // the socket cookie
+    u64 opened_ns;
+    u64 closed_ns; // 0 at a checkpoint
+    u64 bytes_acked;
+    u64 bytes_received;
+    connection_info_t conn; // s_* is the local end, d_* the remote one
+    u32 netns;
+    u8 role;
+    u8 role_source;
+    u8 close_reason; // enum conn_close_reason, 0 at a checkpoint
+    u8 _pad[5];
+} conn_record_t;
