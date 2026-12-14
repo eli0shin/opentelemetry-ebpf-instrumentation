@@ -36,6 +36,8 @@ func TestSocketFilterQueuesNoPacketsOnItsSocket(t *testing.T) {
 	t.Cleanup(func() { clientConn.Close() })
 
 	fetcher := newTestSockFlowFetcher(t)
+	// packets that arrived before the filter was attached are queued whole
+	drainSocket(t, fetcher.packetSock)
 
 	exchangeUDP(t, clientConn, serverConn)
 	waitForFlows(t, fetcher, [][2]netip.AddrPort{{client, server}, {server, client}})
@@ -43,6 +45,19 @@ func TestSocketFilterQueuesNoPacketsOnItsSocket(t *testing.T) {
 	buf := make([]byte, 1)
 	_, _, err = unix.Recvfrom(fetcher.packetSock, buf, unix.MSG_DONTWAIT)
 	require.ErrorIs(t, err, unix.EAGAIN, "the socket filter queued a packet on its socket")
+}
+
+func drainSocket(t *testing.T, fd int) {
+	t.Helper()
+
+	buf := make([]byte, 1)
+	for {
+		_, _, err := unix.Recvfrom(fd, buf, unix.MSG_DONTWAIT)
+		if err != nil {
+			require.ErrorIs(t, err, unix.EAGAIN)
+			return
+		}
+	}
 }
 
 // Evicting the flows map while the fetcher closes it must not race. Run under
