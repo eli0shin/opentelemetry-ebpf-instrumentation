@@ -27,7 +27,7 @@ import (
 )
 
 // $BPF_CLANG and $BPF_CFLAGS are set by the Makefile.
-//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -type conn_record_t -type conn_role -type conn_role_source -type conn_close_reason -target $BPF_TARGETS Bpf ../../../../bpf/connevents/connevents.c -- -I../../../../bpf
+//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -type conn_record_t -type conn_role -type conn_role_source -type conn_close_reason -type conn_failure_reason -target $BPF_TARGETS Bpf ../../../../bpf/connevents/connevents.c -- -I../../../../bpf
 
 const recordSize = int(unsafe.Sizeof(BpfConnRecordT{}))
 
@@ -189,6 +189,7 @@ func ParseRecord(raw []byte) (connevents.Socket, error) {
 		BytesAcked:    rec.BytesAcked,
 		BytesReceived: rec.BytesReceived,
 		CloseReason:   closeReason(rec.CloseReason),
+		FailureReason: failureReason(rec.FailureReason),
 	}
 	if rec.OpenedNs != 0 {
 		s.OpenedAt = timing.KernelTime(rec.OpenedNs)
@@ -227,5 +228,25 @@ func closeReason(r uint8) connevents.CloseReason {
 		return connevents.CloseReasonTimedOut
 	default:
 		return connevents.CloseReasonOther
+	}
+}
+
+// failureReason is 0 for a socket that established.
+func failureReason(r uint8) connevents.FailureReason {
+	switch BpfConnFailureReason(r) {
+	case 0:
+		return 0
+	case BpfConnFailureReasonConnFailureReasonRefused:
+		return connevents.FailureReasonRefused
+	case BpfConnFailureReasonConnFailureReasonTimedOut:
+		return connevents.FailureReasonTimedOut
+	case BpfConnFailureReasonConnFailureReasonReset:
+		return connevents.FailureReasonReset
+	case BpfConnFailureReasonConnFailureReasonHostUnreachable:
+		return connevents.FailureReasonHostUnreachable
+	case BpfConnFailureReasonConnFailureReasonNetUnreachable:
+		return connevents.FailureReasonNetUnreachable
+	default:
+		return connevents.FailureReasonOther
 	}
 }

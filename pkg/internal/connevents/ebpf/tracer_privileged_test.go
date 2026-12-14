@@ -335,3 +335,98 @@ func TestTracerCountsOnlyTheFinsThatMoved(t *testing.T) {
 	}
 	assert.True(t, found, "the server's socket is still open")
 }
+
+// readFailure reads close records until it sees the failed connect attempt to
+// server, and returns it with the failed attempts read before it. The tracer
+// sees every socket on the kernel, so it skips other connections' records.
+func readFailure(t *testing.T, closes *ringbuf.Reader, server *net.TCPAddr) (failed connevents.Socket, before []connevents.Socket) {
+	t.Helper()
+	closes.SetDeadline(time.Now().Add(5 * time.Second))
+	for {
+		rec, err := closes.Read()
+		require.NoError(t, err)
+		s, err := ParseRecord(rec.RawSample)
+		require.NoError(t, err)
+		if s.FailureReason == 0 {
+			continue
+		}
+		if s.RemoteAddr.IP().Equal(server.IP) && int(s.RemotePort) == server.Port {
+			return s, before
+		}
+		before = append(before, s)
+	}
+}
+
+// closedPort returns a port on ip that nothing listens on.
+func closedPort(t *testing.T, ip string) uint16 {
+	t.Helper()
+	l, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.ParseIP(ip)})
+	require.NoError(t, err)
+	port := uint16(l.Addr().(*net.TCPAddr).Port)
+	require.NoError(t, l.Close())
+	return port
+}
+
+func TestTracerReportsARefusedConnectAttempt(t *testing.T) {
+	tr := newTestTracer(t)
+	closes, err := ringbuf.NewReader(tr.ClosesMap())
+	require.NoError(t, err)
+	t.Cleanup(func() { closes.Close() })
+
+	loopback := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(closedPort(t, "127.0.0.1"))}
+	_, err = net.DialTCP("tcp4", nil, loopback)
+	require.Error(t, err)
+
+	var server *net.TCPAddr
+	testNetNS(t, func() {
+		server = &net.TCPAddr{IP: net.ParseIP(serverIP), Port: int(closedPort(t, serverIP))}
+		_, err := net.DialTCP("tcp4", &net.TCPAddr{IP: net.ParseIP(clientIP)}, server)
+		require.Error(t, err)
+	})
+
+	failed, before := readFailure(t, closes, server)
+	for _, s := range before {
+		assert.False(t, s.RemoteAddr.IP().IsLoopback() && int(s.RemotePort) == loopback.Port,
+			"a loopback attempt was reported")
+	}
+	assert.Equal(t, connevents.FailureReasonRefused, failed.FailureReason)
+	assert.Equal(t, connevents.RoleClient, failed.Role)
+	assert.Equal(t, clientIP, failed.LocalAddr.IP().String())
+	assert.Equal(t, serverIP, failed.RemoteAddr.IP().String())
+	assert.NotZero(t, failed.NetNS)
+
+	sockets, err := tr.Checkpoint()
+	require.NoError(t, err)
+	for _, s := range sockets {
+		assert.NotEqual(t, server.Port, int(s.RemotePort), "a failed attempt keeps no storage")
+	}
+}
+
+func TestTracerReportsAnAbortedConnectAttemptAsOther(t *testing.T) {
+	tr := newTestTracer(t)
+	closes, err := ringbuf.NewReader(tr.ClosesMap())
+	require.NoError(t, err)
+	t.Cleanup(func() { closes.Close() })
+
+	// A route through the loopback interface to an address no interface
+	// holds: the SYN is dropped, and the dial gives up before any answer.
+	server := &net.TCPAddr{IP: net.ParseIP("10.99.0.3"), Port: 443}
+	testNetNS(t, func() {
+		lo, err := netlink.LinkByName("lo")
+		require.NoError(t, err)
+		dst := &net.IPNet{IP: server.IP, Mask: net.CIDRMask(32, 32)}
+		require.NoError(t, netlink.RouteAdd(&netlink.Route{LinkIndex: lo.Attrs().Index, Dst: dst}))
+
+		d := net.Dialer{
+			LocalAddr: &net.TCPAddr{IP: net.ParseIP(clientIP)},
+			Timeout:   200 * time.Millisecond,
+		}
+		_, err = d.Dial("tcp4", server.String())
+		require.Error(t, err)
+	})
+
+	failed, _ := readFailure(t, closes, server)
+	assert.Equal(t, connevents.FailureReasonOther, failed.FailureReason)
+	assert.Equal(t, connevents.RoleClient, failed.Role)
+	assert.Equal(t, clientIP, failed.LocalAddr.IP().String())
+}

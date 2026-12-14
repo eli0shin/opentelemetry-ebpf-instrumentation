@@ -24,11 +24,20 @@
 
 #include <netolly/listeners.h>
 
+#ifndef ECONNREFUSED
+#define ECONNREFUSED 111
+#endif
 #ifndef ECONNRESET
 #define ECONNRESET 104
 #endif
 #ifndef ETIMEDOUT
 #define ETIMEDOUT 110
+#endif
+#ifndef EHOSTUNREACH
+#define EHOSTUNREACH 113
+#endif
+#ifndef ENETUNREACH
+#define ENETUNREACH 101
 #endif
 
 char __license[] SEC("license") = "Dual MIT/GPL";
@@ -38,6 +47,7 @@ const conn_record_t *unused_conn_record __attribute__((unused));
 const enum conn_role *unused_conn_role __attribute__((unused));
 const enum conn_role_source *unused_conn_role_source __attribute__((unused));
 const enum conn_close_reason *unused_conn_close_reason __attribute__((unused));
+const enum conn_failure_reason *unused_conn_failure_reason __attribute__((unused));
 
 struct {
     __uint(type, BPF_MAP_TYPE_SK_STORAGE);
@@ -163,6 +173,25 @@ static __always_inline u8 close_reason(const struct sock *sk) {
     }
 }
 
+// statsolly's classes of sk_err (sk_err_to_reason in bpf/statsolly/tp_tcp.c).
+// An attempt the client aborted itself has no error, and counts as other.
+static __always_inline u8 failure_reason(const struct sock *sk) {
+    switch (BPF_CORE_READ(sk, sk_err)) {
+    case ECONNREFUSED:
+        return conn_failure_reason_refused;
+    case ETIMEDOUT:
+        return conn_failure_reason_timed_out;
+    case ECONNRESET:
+        return conn_failure_reason_reset;
+    case EHOSTUNREACH:
+        return conn_failure_reason_host_unreachable;
+    case ENETUNREACH:
+        return conn_failure_reason_net_unreachable;
+    default:
+        return conn_failure_reason_other;
+    }
+}
+
 static __always_inline void track_handshake(struct sock *sk, const u8 role) {
     connection_info_t conn = {};
     if (!read_conn(sk, &conn) || conn_is_local(&conn)) {
@@ -198,6 +227,31 @@ static __always_inline void report_close(struct sock *sk, const int oldstate) {
     bpf_sk_storage_delete(&conn_states, sk);
 }
 
+// A connect attempt that closed before it established. As in statsolly, a
+// server's half-open socket that closed without an error isn't a failure.
+static __always_inline void report_failure(struct sock *sk, const u8 role) {
+    if (role == conn_role_server && BPF_CORE_READ(sk, sk_err) == 0) {
+        return;
+    }
+
+    connection_info_t conn = {};
+    if (!read_conn(sk, &conn) || conn_is_local(&conn)) {
+        return;
+    }
+
+    conn_record_t *const rec = bpf_ringbuf_reserve(&conn_closes, sizeof(*rec), 0);
+    if (!rec) {
+        return;
+    }
+
+    __builtin_memset(rec, 0, sizeof(*rec));
+    rec->conn = conn;
+    rec->netns = sock_netns(sk);
+    rec->role = role;
+    rec->failure_reason = failure_reason(sk);
+    bpf_ringbuf_submit(rec, 0);
+}
+
 // A BTF tracepoint, which needs no tracefs, so it attaches where tracefs isn't
 // mounted. Its arguments are those of trace_inet_sock_set_state(const struct
 // sock *sk, const int oldstate, const int newstate).
@@ -215,6 +269,10 @@ int obi_connevents_tp_inet_sock_set_state(const u64 *ctx) {
         track_handshake(sk, conn_role_client);
     } else if (newstate == TCP_ESTABLISHED && oldstate == TCP_SYN_RECV) {
         track_handshake(sk, conn_role_server);
+    } else if (newstate == TCP_CLOSE && oldstate == TCP_SYN_SENT) {
+        report_failure(sk, conn_role_client);
+    } else if (newstate == TCP_CLOSE && oldstate == TCP_SYN_RECV) {
+        report_failure(sk, conn_role_server);
     } else if (newstate == TCP_CLOSE) {
         report_close(sk, oldstate);
     }

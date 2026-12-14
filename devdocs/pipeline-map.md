@@ -120,14 +120,14 @@ flowchart TD
 
 Enabled by `connection_events`. The source keeps one `connevents.Tracker`: every checkpoint
 interval it reads the open connections with the eBPF storage iterator, and it takes each closed
-connection from the ring buffer. It sends opened, checkpoint, closed and summary records, which
-leave as logs through the OBI Collector receiver.
+connection and failed connect attempt from the ring buffer. It sends opened, checkpoint, closed,
+summary and failed records, which leave as logs through the OBI Collector receiver.
 
 ```mermaid
 flowchart TD
     classDef optional stroke-dasharray: 3 3;
     IT(eBPF<br/>Storage Iterator) --> SRC
-    RT(eBPF<br/>Ringbuf of closes) --> SRC
+    RT(eBPF<br/>Ringbuf of closes<br/>and failed connects) --> SRC
     SRC(Connection events<br/>source) --> K8S
     KIN(Kube informer):::optional --> KSTORE
     KSTORE(Kube Store):::optional --> K8S

@@ -75,8 +75,38 @@ func (r CloseReason) String() string {
 	}
 }
 
+// FailureReason tells why a connect attempt never established.
+type FailureReason uint8
+
+const (
+	FailureReasonRefused FailureReason = iota + 1
+	FailureReasonTimedOut
+	FailureReasonReset
+	FailureReasonHostUnreachable
+	FailureReasonNetUnreachable
+	FailureReasonOther
+)
+
+func (r FailureReason) String() string {
+	switch r {
+	case FailureReasonRefused:
+		return "refused"
+	case FailureReasonTimedOut:
+		return "timed_out"
+	case FailureReasonReset:
+		return "reset"
+	case FailureReasonHostUnreachable:
+		return "host_unreachable"
+	case FailureReasonNetUnreachable:
+		return "net_unreachable"
+	default:
+		return "other"
+	}
+}
+
 // Socket is one TCP connection as its socket on this host reports it, either
-// at a checkpoint or when it closes.
+// at a checkpoint or when it closes. A connect attempt that never established
+// is reported when it closes, with only its ends, role and FailureReason.
 type Socket struct {
 	// ID is unique per host: the kernel's socket cookie.
 	ID         uint64
@@ -95,6 +125,8 @@ type Socket struct {
 	// ClosedAt is zero unless the socket closed.
 	ClosedAt    time.Time
 	CloseReason CloseReason
+	// FailureReason is zero unless the socket never established.
+	FailureReason FailureReason
 
 	// The kernel's per-socket payload counters: bytes the socket sent and the
 	// peer acknowledged, and bytes it received.
