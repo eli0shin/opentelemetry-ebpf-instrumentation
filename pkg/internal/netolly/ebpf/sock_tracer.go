@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/cilium/ebpf"
@@ -43,16 +44,39 @@ import (
 )
 
 // $BPF_CLANG and $BPF_CFLAGS are set by the Makefile.
-//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -type flow_metrics_t -type flow_id_t -type flow_record_t -type packet_count_t -target $BPF_TARGETS NetSk ../../../../bpf/netolly/flows_sock.c -- -I../../../../bpf
+//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -type flow_metrics_t -type flow_id_t -type flow_record_t -type packet_count_t -type udp_server_key_t -type listener_key -target $BPF_TARGETS NetSk ../../../../bpf/netolly/flows_sock.c -- -I../../../../bpf
+
+// udpFirstPacketDelay is how long after the agent starts a UDP flow must
+// first be seen for its first packet to name the initiator. Flows seen
+// earlier were already running.
+const udpFirstPacketDelay = 2 * time.Minute
+
+// constant defined in flows_common.h as "volatile const"
+const constUDPFirstPacketAfterNs = "udp_first_packet_after_ns"
+
+// sockFilterObjects are the socket filter and every map of flows_sock.c,
+// without the seeding iterators, which load separately.
+type sockFilterObjects struct {
+	NetSkMaps
+	ObiSocketFilter *ebpf.Program `ebpf:"obi_socket__filter"`
+}
+
+func (o *sockFilterObjects) Close() error {
+	return errors.Join(o.NetSkMaps.Close(), o.ObiSocketFilter.Close())
+}
 
 // SockFlowFetcher reads and forwards the Flows from the eBPF kernel space with a socket filter implementation.
 // It provides access both to flows that are aggregated in the kernel space (via PerfCPU hashmap)
 // and to flows that are forwarded by the kernel via ringbuffer because could not be aggregated
 // in the map
 type SockFlowFetcher struct {
-	log           *slog.Logger
+	log *slog.Logger
+	// seederMu is held through a whole seeding, which can wait for the
+	// Kubernetes informer, so it is separate from objectsMu
+	seederMu      sync.Mutex
+	seeder        *initiatorSeeder
 	objectsMu     sync.Mutex
-	objects       *NetSkObjects
+	objects       *sockFilterObjects
 	ringbufReader *ringbuf.Reader
 	flowMapReader flowMapReader
 }
@@ -61,6 +85,7 @@ func NewSockFlowFetcher(
 	sampling, cacheMaxSize int,
 	portGuessPolicy flowdef.PortGuessPolicy,
 	cfg *config.EBPFTracer,
+	podIPs PodIPsFunc,
 ) (*SockFlowFetcher, error) {
 	startTime := uint64(timing.MonoTimeNow())
 	tlog := tlog()
@@ -69,7 +94,7 @@ func NewSockFlowFetcher(
 			"error", err)
 	}
 
-	objects := NetSkObjects{}
+	objects := sockFilterObjects{}
 	spec, err := LoadNetSk()
 	if err != nil {
 		return nil, fmt.Errorf("loading BPF data: %w", err)
@@ -78,7 +103,6 @@ func NewSockFlowFetcher(
 	// Resize aggregated flows and flow directions maps according to user-provided configuration
 	spec.Maps[aggregatedFlowsMap].MaxEntries = uint32(cacheMaxSize)
 	spec.Maps[flowDirectionsMap].MaxEntries = uint32(cacheMaxSize)
-	spec.Maps[connInitiatorsMap].MaxEntries = uint32(cacheMaxSize)
 
 	convenience.SetupMapSizes(spec, cfg.MapsConfig.GlobalScaleFactor)
 
@@ -91,16 +115,31 @@ func NewSockFlowFetcher(
 	if portGuessPolicy == flowdef.PortGuessOrdinal {
 		portGuessing = 1
 	}
+	if err := convenience.RewriteConstants(spec, map[string]any{
+		constSampling:              uint32(sampling),
+		constTraceMessages:         uint8(traceMsgs),
+		constPortGuessing:          portGuessing,
+		constUDPFirstPacketAfterNs: startTime + uint64(udpFirstPacketDelay),
+		gBpfDebug:                  cfg.BpfDebug,
+	}); err != nil {
+		return nil, fmt.Errorf("rewriting BPF constants: %w", err)
+	}
+
+	// Loading takes a copy of the spec, as it rewrites the maps it shares.
+	// The seeding iterators load from another copy, so that a kernel that
+	// rejects them still collects flows.
 	sharedMaps := map[string]*ebpf.Map{}
 	var mu sync.Mutex
-	if err := convenience.LoadSpec(spec, &objects, map[string]any{
-		constSampling:      uint32(sampling),
-		constTraceMessages: uint8(traceMsgs),
-		constPortGuessing:  portGuessing,
-		gBpfDebug:          cfg.BpfDebug,
-	}, sharedMaps, &mu, "", nil); err != nil {
+	if err := convenience.LoadSpec(spec.Copy(), &objects, nil, sharedMaps, &mu, "", nil); err != nil {
 		printVerifierErrorInfo(err)
 		return nil, err
+	}
+
+	seeder, err := loadInitiatorSeeder(spec.Copy(), sharedMaps, &mu, &objects.NetSkMaps, podIPs)
+	if err != nil {
+		printVerifierErrorInfo(err)
+		tlog.Warn("can't load the socket iterators; connections open before the agent started keep an unknown initiator",
+			"error", err)
 	}
 
 	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW, int(htons(unix.ETH_P_ALL)))
@@ -121,9 +160,44 @@ func NewSockFlowFetcher(
 	return &SockFlowFetcher{
 		log:           tlog,
 		objects:       &objects,
+		seeder:        seeder,
 		ringbufReader: flows,
 		flowMapReader: chooseMapReader(cfg.ForceBPFMapReader, objects.AggregatedFlows, cacheMaxSize, startTime),
 	}, nil
+}
+
+// SeedInitiators records who initiated each open TCP connection now and every
+// seedInterval, until ctx is done.
+func (m *SockFlowFetcher) SeedInitiators(ctx context.Context) {
+	ticker := time.NewTicker(seedInterval)
+	defer ticker.Stop()
+
+	for m.seedInitiators(ctx) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// seedInitiators returns false once there is no seeder: it didn't load, or
+// the fetcher closed.
+func (m *SockFlowFetcher) seedInitiators(ctx context.Context) bool {
+	m.seederMu.Lock()
+	defer m.seederMu.Unlock()
+	if m.seeder == nil {
+		return false
+	}
+
+	start := time.Now()
+	if err := m.seeder.seed(ctx); err != nil {
+		m.log.Warn("can't seed connection initiators", "error", err)
+		return true
+	}
+	m.log.Debug("seeded connection initiators", "duration", time.Since(start))
+
+	return true
 }
 
 func printVerifierErrorInfo(err error) {
@@ -162,6 +236,16 @@ func (m *SockFlowFetcher) Close() error {
 			errs = append(errs, err)
 		}
 	}
+
+	// the seeder uses the objects' maps, so it closes first
+	m.seederMu.Lock()
+	if m.seeder != nil {
+		if err := m.seeder.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		m.seeder = nil
+	}
+	m.seederMu.Unlock()
 
 	m.objectsMu.Lock()
 	obj := m.objects

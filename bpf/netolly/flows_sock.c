@@ -21,6 +21,7 @@
 // https://github.com/netobserv/netobserv-ebpf-agent/tree/release-1.4
 
 #include <bpfcore/vmlinux.h>
+#include <bpfcore/bpf_core_read.h>
 #include <bpfcore/bpf_helpers.h>
 #include <bpfcore/bpf_endian.h>
 
@@ -30,6 +31,7 @@
 #include <logger/bpf_dbg.h>
 
 #include <netolly/flows_common.h>
+#include <netolly/listeners.h>
 
 struct __tcphdr {
     __be16 source;
@@ -325,9 +327,151 @@ cleanup:
     return TC_ACT_UNSPEC;
 }
 
+// Key: the local end of an unconnected UDP socket bound to a port, with a
+// wildcard address as all zeros. User space expands these into udp_servers.
+// Value: the tgid of a process holding the socket.
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, struct listener_key);
+    __type(value, u32);
+    __uint(max_entries, k_max_udp_servers);
+    __uint(pinning, OBI_PIN_INTERNAL);
+} udp_binds SEC(".maps");
+
+// The socket behind an open file, if it is an IPv4 or IPv6 one.
+static __always_inline struct sock *inet_sock_from_file(struct file *file) {
+    const struct socket *socket = bpf_sock_from_file(file);
+    if (!socket) {
+        return NULL;
+    }
+
+    struct sock *sk = BPF_CORE_READ(socket, sk);
+    if (!sk) {
+        return NULL;
+    }
+
+    const u16 family = BPF_CORE_READ(sk, __sk_common.skc_family);
+    if (family != AF_INET && family != AF_INET6) {
+        return NULL;
+    }
+
+    return sk;
+}
+
+static __always_inline void record_udp_bind(const struct sock_common *skc, const u32 tgid) {
+    // a connected UDP socket is a client
+    if (BPF_CORE_READ(skc, skc_state) == TCP_ESTABLISHED) {
+        return;
+    }
+
+    const struct listener_key key = listener_key_from_skc(skc);
+    if (key.port == 0) {
+        return;
+    }
+
+    bpf_map_update_elem(&udp_binds, &key, &tgid, BPF_ANY);
+}
+
+// Records which end of an established TCP connection initiated it: the end
+// whose local port a listening socket owns is the server.
+static __always_inline void seed_conn_initiator(const struct sock_common *skc) {
+    if (BPF_CORE_READ(skc, skc_state) != TCP_ESTABLISHED) {
+        return;
+    }
+
+    flow_id id;
+    __builtin_memset(&id, 0, sizeof(id));
+    sock_local_addr(skc, &id.src_ip);
+    sock_remote_addr(skc, &id.dst_ip);
+    id.src_port = BPF_CORE_READ(skc, skc_num);
+    id.dst_port = bpf_ntohs(BPF_CORE_READ(skc, skc_dport));
+
+    conn_initiator_key key;
+    const u8 low_is_src = fill_conn_initiator_key(&id, &key);
+
+    // the flow's source is this socket's local end
+    u8 initiator_index;
+    if (listeners_has_local_end(skc)) {
+        initiator_index = low_is_src ? INITIATOR_HIGH : INITIATOR_LOW;
+    } else {
+        initiator_index = low_is_src ? INITIATOR_LOW : INITIATOR_HIGH;
+    }
+
+    bpf_map_update_elem(&conn_initiators, &key, &initiator_index, BPF_NOEXIST);
+}
+
+// The initiator seeding runs these iterators in two passes: first every
+// listening socket and UDP bind is recorded, then every established TCP
+// connection is looked up. iter/task_file walks the sockets that processes in
+// the agent's PID namespace hold, in every network namespace. iter/tcp walks
+// the agent's own network namespace, including sockets no process holds.
+
+SEC("iter/task_file")
+int obi_iter_task_file_listeners(struct bpf_iter__task_file *ctx) {
+    struct file *file = ctx->file;
+    const struct task_struct *task = ctx->task;
+    if (!file || !task) {
+        return 0;
+    }
+
+    const struct sock *sk = inet_sock_from_file(file);
+    if (!sk) {
+        return 0;
+    }
+
+    const struct sock_common *skc = (const struct sock_common *)sk;
+    const u16 protocol = BPF_CORE_READ(sk, sk_protocol);
+    if (listener_protocol_is_tcp(protocol)) {
+        listeners_record(skc);
+    } else if (protocol == IPPROTO_UDP) {
+        record_udp_bind(skc, BPF_CORE_READ(task, tgid));
+    }
+
+    return 0;
+}
+
+SEC("iter/tcp")
+int obi_iter_tcp_listeners(struct bpf_iter__tcp *ctx) {
+    const struct sock_common *skc = ctx->sk_common;
+    if (!skc) {
+        return 0;
+    }
+
+    listeners_record(skc);
+    return 0;
+}
+
+SEC("iter/task_file")
+int obi_iter_task_file_conns(struct bpf_iter__task_file *ctx) {
+    struct file *file = ctx->file;
+    if (!file) {
+        return 0;
+    }
+
+    const struct sock *sk = inet_sock_from_file(file);
+    if (!sk || !listener_protocol_is_tcp(BPF_CORE_READ(sk, sk_protocol))) {
+        return 0;
+    }
+
+    seed_conn_initiator((const struct sock_common *)sk);
+    return 0;
+}
+
+SEC("iter/tcp")
+int obi_iter_tcp_conns(struct bpf_iter__tcp *ctx) {
+    const struct sock_common *skc = ctx->sk_common;
+    if (!skc) {
+        return 0;
+    }
+
+    seed_conn_initiator(skc);
+    return 0;
+}
+
 // Force emitting structs into the ELF for automatic creation of Golang struct
 const flow_metrics *unused_flow_metrics __attribute__((unused));
 const flow_id *unused_flow_id __attribute__((unused));
 const flow_record *unused_flow_record __attribute__((unused));
+const udp_server_key *unused_udp_server_key __attribute__((unused));
 
 char _license[] SEC("license") = "GPL";

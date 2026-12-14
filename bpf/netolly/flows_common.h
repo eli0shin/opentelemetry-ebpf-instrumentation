@@ -6,6 +6,9 @@
 #include <bpfcore/vmlinux.h>
 #include <bpfcore/bpf_helpers.h>
 
+#include <common/pin_internal.h>
+#include <common/protocol_defs.h>
+
 #include <netolly/flow.h>
 
 #define DISCARD 1
@@ -85,13 +88,39 @@ typedef struct conn_initiator_key_t {
     u16 high_ip_port;
 } __attribute__((packed)) conn_initiator_key;
 
+// Sized for every connection open on a busy node, which the socket iterators
+// seed, rather than for the flows of one aggregation period
+enum { k_max_conn_initiators = 1 << 16 };
+
 // Key: the flow identifier.
-// Value: the connection initiator index (INITIATOR_LOW, INITIATOR_HIGH).
+// Value: the connection initiator index (INITIATOR_LOW, INITIATOR_HIGH), or
+// INITIATOR_UNKNOWN for a UDP flow first seen too early to tell.
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __type(key, conn_initiator_key);
     __type(value, u8);
+    __uint(max_entries, k_max_conn_initiators);
+    __uint(pinning, OBI_PIN_INTERNAL);
 } conn_initiators SEC(".maps");
+
+enum { k_max_udp_servers = 1 << 13 };
+
+// An address and port that an unconnected UDP socket is bound to
+typedef struct udp_server_key_t {
+    struct in6_addr addr;
+    u16 port;
+    u8 _pad[2];
+} udp_server_key;
+
+// Key: a UDP server's address and port, written by user space.
+// Value: unused.
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, udp_server_key);
+    __type(value, u8);
+    __uint(max_entries, k_max_udp_servers);
+    __uint(pinning, OBI_PIN_INTERNAL);
+} udp_servers SEC(".maps");
 
 const u8 ip4in6[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
 
@@ -102,6 +131,11 @@ volatile const u8 trace_messages = 0;
 // Port guessing policy constants
 enum { PORT_GUESSING_NONE = 0, PORT_GUESSING_ORDINAL = 1 };
 volatile const u8 port_guessing = PORT_GUESSING_NONE;
+
+// Monotonic time after which a new UDP flow's first packet names its
+// initiator. Flows seen before then were already running when the agent
+// started. Zero leaves UDP flows without an initiator.
+volatile const u64 udp_first_packet_after_ns = 0;
 
 // we can safely assume that the passed address is IPv6 as long as we encode IPv4
 // as IPv6 during the creation of the flow_id.
@@ -141,10 +175,51 @@ static inline u8 fill_conn_initiator_key(flow_id *id, conn_initiator_key *key) {
     return 1;
 }
 
+static __always_inline bool tracks_udp_initiator(const flow_id *id) {
+    return id->transport_protocol == IPPROTO_UDP && udp_first_packet_after_ns != 0;
+}
+
+static __always_inline bool is_udp_server(const struct in6_addr *addr, const u16 port) {
+    udp_server_key key = {.port = port};
+    __builtin_memcpy(&key.addr, addr, sizeof(key.addr));
+
+    return bpf_map_lookup_elem(&udp_servers, &key) != NULL;
+}
+
+// The end that isn't a UDP server initiated the flow. Returns INITIATOR_SRC,
+// INITIATOR_DST, or INITIATOR_UNKNOWN when neither or both ends are servers.
+static __always_inline u8 udp_server_initiator(const flow_id *id) {
+    const bool src_is_server = is_udp_server(&id->src_ip, id->src_port);
+    const bool dst_is_server = is_udp_server(&id->dst_ip, id->dst_port);
+
+    if (src_is_server == dst_is_server) {
+        return INITIATOR_UNKNOWN;
+    }
+    return dst_is_server ? INITIATOR_SRC : INITIATOR_DST;
+}
+
+// UDP has no handshake, so the first packet's source initiated the flow, as
+// conntrack assumes. Flows first seen right after the agent started were
+// already running and stay INITIATOR_UNKNOWN.
+static __always_inline u8 udp_first_packet_initiator(const u8 low_is_src) {
+    if (bpf_ktime_get_ns() < udp_first_packet_after_ns) {
+        return INITIATOR_UNKNOWN;
+    }
+    return low_is_src ? INITIATOR_LOW : INITIATOR_HIGH;
+}
+
 // returns INITIATOR_SRC or INITIATOR_DST, but might return INITIATOR_UNKNOWN
 // if the connection initiator couldn't be found. The user-space OBI pipeline
 // will handle this last case heuristically
 static inline u8 get_connection_initiator(flow_id *id, u16 flags) {
+    const bool track_udp = tracks_udp_initiator(id);
+    if (track_udp) {
+        const u8 server_initiator = udp_server_initiator(id);
+        if (server_initiator != INITIATOR_UNKNOWN) {
+            return server_initiator;
+        }
+    }
+
     conn_initiator_key initiator_key;
     // from the initiator_key with sorted ip/ports, know the index of the
     // endpoint that that initiated the connection, which might be the low or the high address
@@ -169,9 +244,13 @@ static inline u8 get_connection_initiator(flow_id *id, u16 flags) {
             } else {
                 initiator_index = INITIATOR_HIGH;
             }
+        } else if (track_udp) {
+            initiator_index = udp_first_packet_initiator(low_is_src);
         }
 
-        if (initiator_index != INITIATOR_UNKNOWN) {
+        // An unknown UDP initiator is stored too, so that a flow already
+        // running at startup isn't later taken for a new one
+        if (initiator_index != INITIATOR_UNKNOWN || track_udp) {
             bpf_map_update_elem(&conn_initiators, &initiator_key, &initiator_index, BPF_NOEXIST);
         }
     } else {

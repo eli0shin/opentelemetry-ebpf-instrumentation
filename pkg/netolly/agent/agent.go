@@ -118,6 +118,12 @@ type ebpfFlowFetcher interface {
 	DebugEventsMap() *cebpf.Map
 }
 
+// initiatorSeeder is implemented by the fetchers that seed connection
+// initiators from the sockets open before the agent started.
+type initiatorSeeder interface {
+	SeedInitiators(ctx context.Context)
+}
+
 // FlowsAgent instantiates a new agent, given a configuration.
 func FlowsAgent(ctxInfo *global.ContextInfo, cfg *obi.Config) (*Flows, error) {
 	alog := alog()
@@ -137,7 +143,7 @@ func FlowsAgent(ctxInfo *global.ContextInfo, cfg *obi.Config) (*Flows, error) {
 
 	alog.Debug("agent IP: " + agentIP.String())
 
-	fetcher, err := newFetcher(cfg, alog, ifaceManager)
+	fetcher, err := newFetcher(ctxInfo, cfg, alog, ifaceManager)
 	if err != nil {
 		return nil, err
 	}
@@ -145,12 +151,18 @@ func FlowsAgent(ctxInfo *global.ContextInfo, cfg *obi.Config) (*Flows, error) {
 	return flowsAgent(ctxInfo, cfg, fetcher, agentIP, ifaceManager)
 }
 
-func newFetcher(cfg *obi.Config, alog *slog.Logger, ifaceManager *tcmanager.InterfaceManager) (ebpfFlowFetcher, error) {
+func newFetcher(
+	ctxInfo *global.ContextInfo,
+	cfg *obi.Config,
+	alog *slog.Logger,
+	ifaceManager *tcmanager.InterfaceManager,
+) (ebpfFlowFetcher, error) {
 	switch cfg.NetworkFlows.Source {
 	case obi.EbpfSourceSock:
 		alog.Info("using socket filter for collecting network events")
 
-		return ebpf.NewSockFlowFetcher(cfg.NetworkFlows.Sampling, cfg.NetworkFlows.CacheMaxFlows, cfg.NetworkFlows.GuessPorts, &cfg.EBPF)
+		return ebpf.NewSockFlowFetcher(cfg.NetworkFlows.Sampling, cfg.NetworkFlows.CacheMaxFlows, cfg.NetworkFlows.GuessPorts, &cfg.EBPF,
+			podIPsFromInformer(ctxInfo.K8sInformer))
 	case obi.EbpfSourceTC:
 		alog.Info("using kernel Traffic Control for collecting network events")
 		ingress, egress := flowDirections(&cfg.NetworkFlows)
@@ -248,6 +260,10 @@ func (f *Flows) Run(ctx context.Context) error {
 	if f.cfg.EBPF.BpfDebug {
 		go logger.ReadDebugEventsMap(runCtx, f.ebpf.DebugEventsMap(),
 			slog.With("component", "netolly.BPFDebug"))
+	}
+
+	if seeder, ok := f.ebpf.(initiatorSeeder); ok {
+		go seeder.SeedInitiators(runCtx)
 	}
 
 	graph, err := f.buildPipeline(ctx)
