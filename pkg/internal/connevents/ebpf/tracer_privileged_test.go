@@ -253,6 +253,13 @@ func TestTracerReportsAResetConnection(t *testing.T) {
 	closed := readCloses(t, closes, 2)
 	assert.Equal(t, connevents.CloseReasonReset, closed[server.ID].CloseReason)
 	assert.Equal(t, connevents.CloseReasonNormal, closed[client.ID].CloseReason, "the side that sent the reset saw no error")
+
+	// No FIN moved either way, so nothing is subtracted for one.
+	closedClient, closedServer := closed[client.ID], closed[server.ID]
+	assert.Equal(t, uint64(clientSends), closedClient.BytesAcked)
+	assert.Equal(t, uint64(serverSends), closedClient.BytesReceived)
+	assert.Equal(t, uint64(serverSends), closedServer.BytesAcked)
+	assert.Equal(t, uint64(clientSends), closedServer.BytesReceived)
 }
 
 func TestTracerSkipsLoopbackConnections(t *testing.T) {
@@ -274,4 +281,45 @@ func TestTracerSkipsLoopbackConnections(t *testing.T) {
 		assert.NotEqual(t, localPort(client), s.LocalPort)
 		assert.NotEqual(t, localPort(server), s.LocalPort)
 	}
+}
+
+func TestTracerCountsOnlyTheFinsThatMoved(t *testing.T) {
+	tr := newTestTracer(t)
+
+	var c *conn
+	testNetNS(t, func() {
+		l := listen(t)
+		t.Cleanup(func() { l.Close() })
+		c = dial(t, l)
+	})
+	t.Cleanup(func() { c.server.Close() })
+	c.exchange(t)
+	clientPort, serverPort := localPort(c.client), localPort(c.server)
+
+	// The client closes and the server doesn't: the client's FIN is sent and
+	// acknowledged, and no FIN comes back.
+	require.NoError(t, c.client.Close())
+	_, err := c.server.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
+
+	var client, server connevents.Socket
+	require.Eventually(t, func() bool {
+		sockets, err := tr.Checkpoint()
+		require.NoError(t, err)
+		var foundClient, foundServer bool
+		for _, s := range sockets {
+			switch {
+			case s.LocalPort == clientPort && s.RemotePort == serverPort:
+				client, foundClient = s, true
+			case s.LocalPort == serverPort && s.RemotePort == clientPort:
+				server, foundServer = s, true
+			}
+		}
+		return foundClient && foundServer
+	}, 5*time.Second, 10*time.Millisecond)
+
+	assert.Equal(t, uint64(clientSends), client.BytesAcked, "the client's FIN isn't payload")
+	assert.Equal(t, uint64(serverSends), client.BytesReceived, "no FIN came back")
+	assert.Equal(t, uint64(serverSends), server.BytesAcked)
+	assert.Equal(t, uint64(clientSends), server.BytesReceived, "the client's FIN isn't payload")
 }

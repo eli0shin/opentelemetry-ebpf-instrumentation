@@ -90,34 +90,48 @@ static __always_inline u32 sock_netns(const struct sock *sk) {
     return BPF_CORE_READ(sk, __sk_common.skc_net.net, ns.inum);
 }
 
-// sk_shutdown bits, from include/net/sock.h
-enum {
-    k_rcv_shutdown = 1,
-    k_send_shutdown = 2,
-};
-
 static __always_inline u64 sat_dec(const u64 v) {
     return v > 0 ? v - 1 : 0;
 }
 
+// Whether the socket in state has queued its own FIN.
+static __always_inline bool fin_queued(const int state) {
+    switch (state) {
+    case TCP_FIN_WAIT1:
+    case TCP_FIN_WAIT2:
+    case TCP_CLOSING:
+    case TCP_LAST_ACK:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Whether the socket received its peer's FIN. A local close() sets
+// RCV_SHUTDOWN without one; only tcp_fin sets SOCK_DONE.
+static __always_inline bool fin_received(const struct sock *sk) {
+    const u64 flags = BPF_CORE_READ(sk, __sk_common.skc_flags);
+    return flags & (1UL << bpf_core_enum_value(enum sock_flags, SOCK_DONE));
+}
+
 // bytes_acked and bytes_received count sequence numbers, not payload. An
 // active opener's SYN is in its bytes_acked. A FIN is in its sender's
-// bytes_acked once acknowledged, and in its receiver's bytes_received.
-static __always_inline void read_payload_bytes(conn_record_t *rec, const struct sock *sk) {
+// bytes_acked once acknowledged, and in its receiver's bytes_received. state
+// is the socket's TCP state, or the state it closed from.
+static __always_inline void
+read_payload_bytes(conn_record_t *rec, const struct sock *sk, const int state) {
     const struct tcp_sock *tp = (const struct tcp_sock *)sk;
-    const u8 shutdown = BPF_CORE_READ(sk, sk_shutdown);
 
     u64 acked = BPF_CORE_READ(tp, bytes_acked);
     if (rec->role == conn_role_client) {
         acked = sat_dec(acked);
     }
-    if ((shutdown & k_send_shutdown) &&
-        BPF_CORE_READ(tp, snd_una) == BPF_CORE_READ(tp, write_seq)) {
+    if (fin_queued(state) && BPF_CORE_READ(tp, snd_una) == BPF_CORE_READ(tp, write_seq)) {
         acked = sat_dec(acked);
     }
 
     u64 received = BPF_CORE_READ(tp, bytes_received);
-    if (shutdown & k_rcv_shutdown) {
+    if (fin_received(sk)) {
         received = sat_dec(received);
     }
 
@@ -126,14 +140,14 @@ static __always_inline void read_payload_bytes(conn_record_t *rec, const struct 
 }
 
 static __always_inline void
-fill_record(conn_record_t *rec, struct sock *sk, const conn_state_t *st) {
+fill_record(conn_record_t *rec, struct sock *sk, const conn_state_t *st, const int state) {
     rec->id = bpf_get_socket_cookie(sk);
     rec->opened_ns = st->opened_ns;
     read_conn(sk, &rec->conn);
     rec->netns = sock_netns(sk);
     rec->role = st->role;
     rec->role_source = st->role_source;
-    read_payload_bytes(rec, sk);
+    read_payload_bytes(rec, sk, state);
 }
 
 static __always_inline u8 close_reason(const struct sock *sk) {
@@ -166,7 +180,7 @@ static __always_inline void track_handshake(struct sock *sk, const u8 role) {
     st->role_source = conn_role_source_handshake;
 }
 
-static __always_inline void report_close(struct sock *sk) {
+static __always_inline void report_close(struct sock *sk, const int oldstate) {
     const conn_state_t *const st = bpf_sk_storage_get(&conn_states, sk, NULL, 0);
     if (!st) {
         return;
@@ -175,7 +189,7 @@ static __always_inline void report_close(struct sock *sk) {
     conn_record_t *const rec = bpf_ringbuf_reserve(&conn_closes, sizeof(*rec), 0);
     if (rec) {
         __builtin_memset(rec, 0, sizeof(*rec));
-        fill_record(rec, sk, st);
+        fill_record(rec, sk, st, oldstate);
         rec->closed_ns = bpf_ktime_get_ns();
         rec->close_reason = close_reason(sk);
         bpf_ringbuf_submit(rec, 0);
@@ -202,7 +216,7 @@ int obi_connevents_tp_inet_sock_set_state(const u64 *ctx) {
     } else if (newstate == TCP_ESTABLISHED && oldstate == TCP_SYN_RECV) {
         track_handshake(sk, conn_role_server);
     } else if (newstate == TCP_CLOSE) {
-        report_close(sk);
+        report_close(sk, oldstate);
     }
 
     return 0;
@@ -314,7 +328,7 @@ int obi_connevents_iter_checkpoint(struct bpf_iter__bpf_sk_storage_map *ctx) {
     }
 
     conn_record_t rec = {};
-    fill_record(&rec, sk, st);
+    fill_record(&rec, sk, st, BPF_CORE_READ(sk, __sk_common.skc_state));
     bpf_seq_write(ctx->meta->seq, &rec, sizeof(rec));
 
     return 0;
