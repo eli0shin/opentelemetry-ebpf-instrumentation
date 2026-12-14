@@ -26,7 +26,6 @@
 #include <bpfcore/bpf_endian.h>
 
 #include <common/protocol_defs.h>
-#include <common/tc_act.h>
 
 #include <logger/bpf_dbg.h>
 
@@ -187,23 +186,28 @@ static __always_inline bool same_ip(const u8 *ip1, const u8 *ip2) {
     return true;
 }
 
+// A socket filter returns how many bytes of the packet to queue on its socket.
+// Nothing reads the flow socket, so a queued packet would fill it until the
+// kernel drops every later packet.
+enum { k_queue_no_bytes = 0 };
+
 SEC("socket/filter")
 int obi_socket__filter(struct __sk_buff *skb) {
     // If sampling is defined, will only parse 1 out of "sampling" flows
     if (sampling != 0 && (bpf_get_prandom_u32() % sampling) != 0) {
-        return TC_ACT_UNSPEC;
+        return k_queue_no_bytes;
     }
 
     u16 flags = 0;
     flow_id id;
     __builtin_memset(&id, 0, sizeof(id));
     if (!read_sk_buff(skb, &id, &flags)) {
-        return TC_ACT_UNSPEC;
+        return k_queue_no_bytes;
     }
 
     // ignore traffic that's not egress or ingress
     if (same_ip(id.src_ip.s6_addr, id.dst_ip.s6_addr)) {
-        return TC_ACT_UNSPEC;
+        return k_queue_no_bytes;
     }
 
     const u64 current_time = bpf_ktime_get_ns();
@@ -324,7 +328,7 @@ cleanup:
     if (flags & FIN_FLAG || flags & RST_FLAG) {
         bpf_map_delete_elem(&flow_directions, &id);
     }
-    return TC_ACT_UNSPEC;
+    return k_queue_no_bytes;
 }
 
 // Key: the local end of an unconnected UDP socket bound to a port, with a
