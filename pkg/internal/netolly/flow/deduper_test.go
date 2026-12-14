@@ -93,6 +93,8 @@ func TestDedupe(t *testing.T) {
 
 func TestDedupe_EvictFlows(t *testing.T) {
 	tm := &timerMock{now: time.Now()}
+	originalTimeNow := timeNow
+	t.Cleanup(func() { timeNow = originalTimeNow })
 	timeNow = tm.Now
 	input := msg.NewQueue[[]*ebpf.Record](msg.ChannelBufferLen(100))
 	outputQu := msg.NewQueue[[]*ebpf.Record](msg.ChannelBufferLen(100))
@@ -103,14 +105,14 @@ func TestDedupe_EvictFlows(t *testing.T) {
 	go dedupe(t.Context())
 
 	// Should only accept records 1 and 2, at interface 1
-	input.Send([]*ebpf.Record{oneIf1, twoIf1, oneIf2})
-	assert.Equal(t, []*ebpf.Record{oneIf1, twoIf1},
+	input.Send([]*ebpf.Record{clone(oneIf1), clone(twoIf1), clone(oneIf2)})
+	assert.Equal(t, []*ebpf.Record{unset(oneIf1), unset(twoIf1)},
 		testutil.ReadChannel(t, output, timeout))
 
 	tm.Add(10 * time.Second)
 
 	// After 10 seconds, it still filters existing flows from different interfaces
-	input.Send([]*ebpf.Record{oneIf2})
+	input.Send([]*ebpf.Record{clone(oneIf2)})
 	time.Sleep(100 * time.Millisecond)
 	requireNoEviction(t, output)
 
@@ -119,15 +121,15 @@ func TestDedupe_EvictFlows(t *testing.T) {
 	// Record 2 hasn't been accounted for >expiryTime, so it will accept the it again
 	// whatever the interface.
 	// Since record 1 was accessed 10 seconds ago (<expiry time) it will filter it
-	input.Send([]*ebpf.Record{oneIf2, twoIf2, twoIf1})
-	assert.Equal(t, []*ebpf.Record{twoIf2},
+	input.Send([]*ebpf.Record{clone(oneIf2), clone(twoIf2), clone(twoIf1)})
+	assert.Equal(t, []*ebpf.Record{unset(twoIf2)},
 		testutil.ReadChannel(t, output, timeout))
 
 	tm.Add(20 * time.Second)
 
 	// when all the records expire, the deduper is reset for that flow
-	input.Send([]*ebpf.Record{oneIf2, twoIf2})
-	assert.Equal(t, []*ebpf.Record{oneIf2, twoIf2},
+	input.Send([]*ebpf.Record{clone(oneIf2), clone(twoIf2)})
+	assert.Equal(t, []*ebpf.Record{unset(oneIf2), unset(twoIf2)},
 		testutil.ReadChannel(t, output, timeout))
 }
 
