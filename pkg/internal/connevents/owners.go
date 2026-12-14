@@ -4,13 +4,15 @@
 package connevents // import "go.opentelemetry.io/obi/pkg/internal/connevents"
 
 import (
-	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
-	"strconv"
+	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/hashicorp/golang-lru/v2/simplelru"
 
@@ -19,10 +21,21 @@ import (
 )
 
 // ownerCgroupsCacheLen bounds the cgroups whose names are kept. Each running
-// pod container, systemd unit and LXC container is one cgroup.
-const ownerCgroupsCacheLen = 4096
+// pod container, systemd unit and LXC container is one cgroup, and so is each
+// slice and scope above or inside them.
+const ownerCgroupsCacheLen = 16384
 
-// The cgroup v2 line of /proc/<pid>/cgroup.
+// hostCgroupRoot is where the host mounts the cgroup v2 hierarchy. In a
+// container, it must be the host's hierarchy, mounted read-only, and not the
+// container's own cgroup namespace.
+const hostCgroupRoot = "/sys/fs/cgroup"
+
+// rootCgroupID is the ID of the hierarchy's root: kernfs numbers its nodes
+// from 1.
+const rootCgroupID = 1
+
+// The cgroup v2 line of /proc/<pid>/cgroup, which the container ID formats
+// expect.
 const cgroupV2Prefix = "0::"
 
 func olog() *slog.Logger {
@@ -39,27 +52,32 @@ type OwnerNames struct {
 	Unit string
 }
 
-// OwnerNamer names a socket's owner from its cgroup: a pod, through the
+// OwnerNamer names a socket's owner from its cgroup ID: a pod, through the
 // Kubernetes informer when it is enabled, a systemd unit or an LXC container.
-// It keeps each cgroup's names, so a process that has since exited is named
-// when another socket already named its cgroup.
+// A cgroup's ID is the inode number of its directory in the cgroup v2
+// hierarchy, so the name depends neither on the owner process still running
+// nor on the agent's cgroup namespace.
 //
 // OwnerNamer is not safe for concurrent use.
 type OwnerNamer struct {
-	procRoot string
-	cgroups  *simplelru.LRU[uint64, OwnerNames]
+	cgroupRoot string
+	// cgroups names each cgroup the hierarchy had when it was last read. It
+	// keeps a removed cgroup's names until they are evicted, and empty names
+	// for an ID that was gone by then: the kernel never reuses a cgroup ID.
+	cgroups *simplelru.LRU[uint64, OwnerNames]
 	// pod returns the name and namespace of the pod a container belongs to,
 	// or empty strings. nil without the Kubernetes informer.
 	pod func(containerID string) (name, namespace string)
 }
 
-// NewOwnerNamer creates an OwnerNamer that reads each process's cgroup from
-// /proc, and names pods through k8sInformer when it is enabled.
+// NewOwnerNamer creates an OwnerNamer that reads the host's cgroup v2
+// hierarchy, and names pods through k8sInformer when it is enabled.
 func NewOwnerNamer(ctx context.Context, k8sInformer *kube.MetadataProvider) (*OwnerNamer, error) {
-	n, err := newOwnerNamer("/proc")
+	n, err := newOwnerNamer(hostCgroupRoot)
 	if err != nil {
 		return nil, err
 	}
+	warnUnlessHostHierarchy(hostCgroupRoot)
 	if !k8sInformer.IsKubeEnabled() {
 		return n, nil
 	}
@@ -83,28 +101,39 @@ func (n *OwnerNamer) Name(s *Socket) {
 	s.OwnerNames = n.name(s.Owner)
 }
 
-func newOwnerNamer(procRoot string) (*OwnerNamer, error) {
+func newOwnerNamer(cgroupRoot string) (*OwnerNamer, error) {
 	cgroups, err := simplelru.NewLRU[uint64, OwnerNames](ownerCgroupsCacheLen, nil)
 	if err != nil {
 		return nil, fmt.Errorf("instantiating the owner cgroups cache: %w", err)
 	}
-	return &OwnerNamer{procRoot: procRoot, cgroups: cgroups}, nil
+	return &OwnerNamer{cgroupRoot: cgroupRoot, cgroups: cgroups}, nil
+}
+
+// warnUnlessHostHierarchy warns when root isn't the root of the host's cgroup
+// v2 hierarchy, such as a container's own cgroup namespace, where only the
+// container's own cgroups can be named.
+func warnUnlessHostHierarchy(root string) {
+	id, err := inode(root)
+	if err != nil {
+		olog().Warn("can't read the cgroup hierarchy, so connection owners won't be named",
+			"path", root, "error", err)
+		return
+	}
+	if id != rootCgroupID {
+		olog().Warn("the cgroup hierarchy isn't the host's, so connection owners outside the agent's"+
+			" own cgroup won't be named. Mount the host's cgroup v2 hierarchy read-only there",
+			"path", root)
+	}
 }
 
 func (n *OwnerNamer) name(o Owner) OwnerNames {
-	if o.PID == 0 || o.CgroupID == 0 {
+	if o.CgroupID == 0 {
 		return OwnerNames{}
 	}
 
 	names, ok := n.cgroups.Get(o.CgroupID)
 	if !ok {
-		path, err := n.cgroupPath(o.PID)
-		if err != nil {
-			olog().Debug("can't name a connection's owner", "pid", o.PID, "error", err)
-			return OwnerNames{}
-		}
-		names = namesFromCgroupPath(path)
-		n.cgroups.Add(o.CgroupID, names)
+		names = n.nameNewCgroup(o.CgroupID)
 	}
 
 	// The informer may learn of a pod after its cgroup was first named.
@@ -114,25 +143,59 @@ func (n *OwnerNamer) name(o Owner) OwnerNames {
 	return names
 }
 
-// cgroupPath reads the cgroup v2 path of a process. The path is relative to
-// the reader's cgroup namespace, so in a container it can start with "/..".
-func (n *OwnerNamer) cgroupPath(pid uint32) (string, error) {
-	f, err := os.Open(n.procRoot + "/" + strconv.FormatUint(uint64(pid), 10) + "/cgroup")
-	if err != nil {
-		return "", err
+// nameNewCgroup reads the hierarchy again to name a cgroup created since it
+// was last read.
+func (n *OwnerNamer) nameNewCgroup(id uint64) OwnerNames {
+	if err := n.readCgroups(); err != nil {
+		olog().Debug("can't name a connection's owner", "cgroupID", id, "error", err)
+		return OwnerNames{}
 	}
-	defer f.Close()
 
-	lines := bufio.NewScanner(f)
-	for lines.Scan() {
-		if path, ok := strings.CutPrefix(lines.Text(), cgroupV2Prefix); ok {
-			return path, nil
+	names, ok := n.cgroups.Get(id)
+	if !ok {
+		// The cgroup was removed before the hierarchy was read.
+		n.cgroups.Add(id, OwnerNames{})
+	}
+	return names
+}
+
+// readCgroups names every cgroup in the hierarchy. A cgroup removed while it
+// is read is skipped.
+func (n *OwnerNamer) readCgroups() error {
+	return filepath.WalkDir(n.cgroupRoot, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if path == n.cgroupRoot {
+				return err
+			}
+			return nil
 		}
+		if !d.IsDir() {
+			return nil
+		}
+
+		id, err := inode(path)
+		if err != nil {
+			return nil
+		}
+		rel, err := filepath.Rel(n.cgroupRoot, path)
+		if err != nil {
+			return err
+		}
+		n.cgroups.Add(id, namesFromCgroupPath(filepath.Join("/", rel)))
+		return nil
+	})
+}
+
+func inode(path string) (uint64, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return 0, err
 	}
-	if err := lines.Err(); err != nil {
-		return "", err
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, errors.New("no inode number for " + path)
 	}
-	return "", fmt.Errorf("process %d has no cgroup v2 entry", pid)
+	return stat.Ino, nil
 }
 
 // namesFromCgroupPath names a cgroup v2 path:
@@ -145,9 +208,6 @@ func namesFromCgroupPath(path string) OwnerNames {
 	names.ContainerID, _ = container.IDFromCgroupEntry(cgroupV2Prefix + path)
 
 	parts := strings.Split(strings.Trim(path, "/"), "/")
-	for len(parts) > 0 && parts[0] == ".." {
-		parts = parts[1:]
-	}
 	if len(parts) < 2 {
 		return names
 	}
