@@ -237,13 +237,20 @@ static __always_inline u32 read_drops(const struct sock *sk) {
 static __always_inline void read_tcp_health(conn_record_t *rec, const struct sock *sk) {
     const struct tcp_sock *tp = (const struct tcp_sock *)sk;
 
-    rec->rtt_us = BPF_CORE_READ(tp, srtt_us) >> 3;
-    rec->rtt_var_us = BPF_CORE_READ(tp, mdev_us) >> 2;
-    rec->rtt_min_us = BPF_CORE_READ(tp, rtt_min.s[0].v);
     rec->retransmits = BPF_CORE_READ(tp, total_retrans);
     rec->retransmitted_bytes = BPF_CORE_READ(tp, bytes_retrans);
     rec->rtos = read_total_rto(tp);
     rec->drops = read_drops(sk);
+
+    // Until the first RTT sample, srtt_us is 0 and mdev_us and rtt_min hold
+    // tcp_init_sock's placeholders (1 s and ~0U), which no one measured.
+    const u32 srtt_us = BPF_CORE_READ(tp, srtt_us);
+    if (srtt_us == 0) {
+        return;
+    }
+    rec->rtt_us = srtt_us >> 3;
+    rec->rtt_var_us = BPF_CORE_READ(tp, mdev_us) >> 2;
+    rec->rtt_min_us = BPF_CORE_READ(tp, rtt_min.s[0].v);
 }
 
 static __always_inline void

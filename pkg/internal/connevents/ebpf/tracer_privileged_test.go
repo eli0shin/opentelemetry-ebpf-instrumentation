@@ -1059,3 +1059,60 @@ func TestTracerCountsTheSYNRetriesOfAFailedConnectAttempt(t *testing.T) {
 	failed, _ := readFailure(t, events, server)
 	assert.Equal(t, uint64(1), failed.TCP.Retransmits, "one SYN retry, at 1 s")
 }
+
+func TestTracerLeavesTheRTTOfASocketWithNoSampleAtZero(t *testing.T) {
+	tr := newTestTracer(t)
+
+	testNetNS(t, func() {
+		// Without timestamps, a handshake whose SYN was sent again gives the
+		// client no RTT sample (Karn's rule), and an idle client takes none
+		// after it.
+		require.NoError(t, os.WriteFile("/proc/sys/net/ipv4/tcp_timestamps", []byte("0"), 0o644))
+
+		// A backlog of 0 holds one connection, so the server drops the second
+		// client's SYN until the first is accepted.
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM, 0)
+		require.NoError(t, err)
+		t.Cleanup(func() { unix.Close(fd) })
+		require.NoError(t, unix.Bind(fd, &unix.SockaddrInet4{Addr: [4]byte(net.ParseIP(serverIP).To4())}))
+		require.NoError(t, unix.Listen(fd, 0))
+		sa, err := unix.Getsockname(fd)
+		require.NoError(t, err)
+		server := &net.TCPAddr{IP: net.ParseIP(serverIP), Port: sa.(*unix.SockaddrInet4).Port}
+
+		first, err := net.DialTCP("tcp4", &net.TCPAddr{IP: net.ParseIP(clientIP)}, server)
+		require.NoError(t, err)
+		t.Cleanup(func() { first.Close() })
+
+		retried, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_NONBLOCK, 0)
+		require.NoError(t, err)
+		t.Cleanup(func() { unix.Close(retried) })
+		require.NoError(t, unix.Bind(retried, &unix.SockaddrInet4{Addr: [4]byte(net.ParseIP(clientIP).To4())}))
+		err = unix.Connect(retried, &unix.SockaddrInet4{Port: server.Port, Addr: [4]byte(server.IP.To4())})
+		require.ErrorIs(t, err, unix.EINPROGRESS)
+
+		// The second SYN arrives while the queue is full, and is dropped.
+		time.Sleep(300 * time.Millisecond)
+		accepted, _, err := unix.Accept(fd)
+		require.NoError(t, err)
+		t.Cleanup(func() { unix.Close(accepted) })
+
+		// The retried SYN, at 1 s, finds room.
+		fds := []unix.PollFd{{Fd: int32(retried), Events: unix.POLLOUT}}
+		n, err := unix.Poll(fds, 5000)
+		require.NoError(t, err)
+		require.Equal(t, 1, n, "the connect completes")
+		soErr, err := unix.GetsockoptInt(retried, unix.SOL_SOCKET, unix.SO_ERROR)
+		require.NoError(t, err)
+		require.Zero(t, soErr)
+		id, err := unix.GetsockoptUint64(retried, unix.SOL_SOCKET, unix.SO_COOKIE)
+		require.NoError(t, err)
+
+		s, ok := socketByID(tr, id)
+		require.True(t, ok)
+		require.Equal(t, uint64(1), s.TCP.Retransmits, "the SYN was sent again")
+		assert.Zero(t, s.TCP.RTT)
+		assert.Zero(t, s.TCP.RTTVariation, "not tcp_init_sock's 1 s placeholder")
+		assert.Zero(t, s.TCP.RTTMin, "not rtt_min's ~0U placeholder")
+	})
+}
