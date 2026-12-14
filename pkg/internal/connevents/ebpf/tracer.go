@@ -47,7 +47,7 @@ type Tracer struct {
 	log        *slog.Logger
 	objects    BpfObjects
 	tracepoint link.Link
-	sendmsg    io.Closer
+	sendmsg    []io.Closer
 	accept     io.Closer
 	checkpoint *link.Iter
 }
@@ -89,9 +89,8 @@ func (t *Tracer) attach() error {
 		return fmt.Errorf("attaching the inet_sock_set_state tracepoint: %w", err)
 	}
 
-	t.sendmsg, err = kprobe.Attach("tcp_sendmsg", t.objects.ObiConneventsKprobeTcpSendmsg, false)
-	if err != nil {
-		return fmt.Errorf("attaching the tcp_sendmsg kprobe: %w", err)
+	if err := t.attachSendmsg(); err != nil {
+		return err
 	}
 
 	// The kernel's default maxactive, max(10, 2 * possible CPUs), on purpose:
@@ -124,6 +123,26 @@ func (t *Tracer) attach() error {
 		return fmt.Errorf("attaching the checkpoint iterator: %w", err)
 	}
 
+	return nil
+}
+
+// attachSendmsg probes both TCP send functions, as a kernel can inline either
+// into its caller. Talos's LTO kernel inlines tcp_sendmsg into inet_sendmsg,
+// and on OrbStack's kernel tcp_sendmsg_locked never fires (upstream #275). The
+// first probe to see a socket's first send reports it, so it reports once.
+func (t *Tracer) attachSendmsg() error {
+	sendmsg, err := kprobe.Attach("tcp_sendmsg", t.objects.ObiConneventsKprobeTcpSendmsg, false)
+	if err != nil {
+		return fmt.Errorf("attaching the tcp_sendmsg kprobe: %w", err)
+	}
+	t.sendmsg = append(t.sendmsg, sendmsg)
+
+	locked, err := kprobe.Attach("tcp_sendmsg_locked", t.objects.ObiConneventsKprobeTcpSendmsg, false)
+	if err != nil {
+		t.log.Warn("can't attach the tcp_sendmsg_locked kprobe: TLS server names are missing where the kernel inlines tcp_sendmsg", "error", err)
+		return nil
+	}
+	t.sendmsg = append(t.sendmsg, locked)
 	return nil
 }
 
@@ -185,8 +204,8 @@ func (t *Tracer) Close() error {
 	if t.accept != nil {
 		errs = append(errs, t.accept.Close())
 	}
-	if t.sendmsg != nil {
-		errs = append(errs, t.sendmsg.Close())
+	for _, sendmsg := range t.sendmsg {
+		errs = append(errs, sendmsg.Close())
 	}
 	if t.tracepoint != nil {
 		errs = append(errs, t.tracepoint.Close())
