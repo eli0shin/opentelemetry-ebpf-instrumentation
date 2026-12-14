@@ -298,3 +298,24 @@ func TestStoppedWildcardListenerRecord(t *testing.T) {
 		assert.NotContains(t, m, k)
 	}
 }
+
+func TestWildcardListenerHasNoServerCIDR(t *testing.T) {
+	for _, wildcard := range []net.IP{net.IPv4zero, net.IPv6zero} {
+		t.Run(wildcard.String(), func(t *testing.T) {
+			lr := onlyRecord(t, Logs([]*connevents.Record{{
+				Event: connevents.EventListener,
+				Time:  at,
+				Attrs: pipe.CommonAttrs{
+					DstAddr:  pipe.IPAddr(wildcard.To16()),
+					DstPort:  22,
+					Metadata: map[attr.Name]string{attr.DstCIDR: "internet"},
+				},
+				ListenerState: connevents.ListenerListening,
+			}}))
+
+			m := lr.Attributes().AsRaw()
+			assert.Equal(t, wildcard.String(), m["server.address"])
+			assert.NotContains(t, m, "server.cidr")
+		})
+	}
+}

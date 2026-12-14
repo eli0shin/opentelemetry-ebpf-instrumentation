@@ -106,6 +106,12 @@ func putListener(m pcommon.Map, r *connevents.Record) {
 
 	putDecorations(m, r)
 	putOwner(m, r)
+
+	// A wildcard bind has no address of its own, but falls in a catch-all
+	// entry such as 0.0.0.0/0.
+	if r.Attrs.DstAddr.IP().IsUnspecified() {
+		m.Remove("server.cidr")
+	}
 }
 
 func putDecorations(m pcommon.Map, r *connevents.Record) {
