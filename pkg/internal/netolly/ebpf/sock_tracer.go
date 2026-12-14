@@ -73,10 +73,13 @@ type SockFlowFetcher struct {
 	log *slog.Logger
 	// seederMu is held through a whole seeding, which can wait for the
 	// Kubernetes informer, so it is separate from objectsMu
-	seederMu      sync.Mutex
-	seeder        *initiatorSeeder
-	objectsMu     sync.Mutex
-	objects       *sockFilterObjects
+	seederMu  sync.Mutex
+	seeder    *initiatorSeeder
+	objectsMu sync.Mutex
+	objects   *sockFilterObjects
+	// packetSock is the AF_PACKET socket the filter is attached to, or -1
+	// once the fetcher closes
+	packetSock    int
 	ringbufReader *ringbuf.Reader
 	flowMapReader flowMapReader
 }
@@ -160,6 +163,7 @@ func NewSockFlowFetcher(
 	return &SockFlowFetcher{
 		log:           tlog,
 		objects:       &objects,
+		packetSock:    fd,
 		seeder:        seeder,
 		ringbufReader: flows,
 		flowMapReader: chooseMapReader(cfg.ForceBPFMapReader, objects.AggregatedFlows, cacheMaxSize, startTime),
@@ -250,8 +254,15 @@ func (m *SockFlowFetcher) Close() error {
 	m.objectsMu.Lock()
 	obj := m.objects
 	m.objects = nil
+	packetSock := m.packetSock
+	m.packetSock = -1
 	m.objectsMu.Unlock()
 
+	if packetSock >= 0 {
+		if err := unix.Close(packetSock); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if obj != nil {
 		if err := obj.Close(); err != nil {
 			errs = append(errs, err)
