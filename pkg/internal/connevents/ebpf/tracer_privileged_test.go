@@ -923,3 +923,139 @@ func TestTracerReportsListenersStartingAndStopping(t *testing.T) {
 		})
 	}
 }
+
+// socketByID returns the socket id from a checkpoint.
+func socketByID(tr *Tracer, id uint64) (connevents.Socket, bool) {
+	sockets, err := tr.Checkpoint()
+	if err != nil {
+		return connevents.Socket{}, false
+	}
+	for _, s := range sockets {
+		if s.ID == id {
+			return s, true
+		}
+	}
+	return connevents.Socket{}, false
+}
+
+// addNetem puts a netem qdisc on the loopback interface of the test network
+// namespace, which both ends of its connections share, and returns a function
+// that removes it. Call both inside testNetNS.
+func addNetem(t *testing.T, attrs netlink.NetemQdiscAttrs) (remove func()) {
+	t.Helper()
+	lo, err := netlink.LinkByName("lo")
+	require.NoError(t, err)
+	qdisc := netlink.NewNetem(netlink.QdiscAttrs{
+		LinkIndex: lo.Attrs().Index,
+		Handle:    netlink.MakeHandle(1, 0),
+		Parent:    netlink.HANDLE_ROOT,
+	}, attrs)
+	require.NoError(t, netlink.QdiscAdd(qdisc))
+	return func() { require.NoError(t, netlink.QdiscDel(qdisc)) }
+}
+
+func TestTracerReadsTheRTTOfEachEnd(t *testing.T) {
+	tr := newTestTracer(t)
+	events := newEventsReader(t, tr)
+
+	var c *conn
+	testNetNS(t, func() {
+		l := listen(t)
+		t.Cleanup(func() { l.Close() })
+		c = dial(t, l)
+	})
+	c.exchange(t)
+
+	client, server := socketsOf(t, tr, c)
+	for _, s := range []connevents.Socket{client, server} {
+		assert.Positive(t, s.TCP.RTT, "role %s", s.Role)
+		assert.Positive(t, s.TCP.RTTMin, "role %s", s.Role)
+	}
+
+	c.Close()
+	closed, _ := readCloses(t, events, client.ID, server.ID)
+	assert.Positive(t, closed[client.ID].TCP.RTT, "the close reads the RTT too")
+	assert.Positive(t, closed[server.ID].TCP.RTT, "the close reads the RTT too")
+}
+
+func TestTracerCountsTheRetransmitsOfAStalledConnection(t *testing.T) {
+	tr := newTestTracer(t)
+
+	testNetNS(t, func() {
+		l := listen(t)
+		t.Cleanup(func() { l.Close() })
+		c := dial(t, l)
+		t.Cleanup(c.Close)
+		c.exchange(t)
+		clientID, _ := socketIDs(t, tr, c)
+
+		removeLoss := addNetem(t, netlink.NetemQdiscAttrs{Loss: 100})
+		_, err := c.client.Write(make([]byte, clientSends))
+		require.NoError(t, err)
+
+		var stalled connevents.Socket
+		require.Eventually(t, func() bool {
+			var ok bool
+			stalled, ok = socketByID(tr, clientID)
+			return ok && stalled.TCP.RTOs > 0
+		}, 10*time.Second, 50*time.Millisecond, "the retransmission timer fires")
+		assert.Equal(t, uint64(clientSends), stalled.BytesAcked, "nothing more was acknowledged")
+		assert.GreaterOrEqual(t, stalled.TCP.Retransmits, stalled.TCP.RTOs)
+		assert.GreaterOrEqual(t, stalled.TCP.RetransmittedBytes, uint64(clientSends))
+
+		removeLoss()
+		_, err = io.ReadFull(c.server, make([]byte, clientSends))
+		require.NoError(t, err)
+	})
+}
+
+func TestTracerCountsTheSegmentsEachEndDrops(t *testing.T) {
+	tr := newTestTracer(t)
+
+	testNetNS(t, func() {
+		l := listen(t)
+		t.Cleanup(func() { l.Close() })
+		c := dial(t, l)
+		t.Cleanup(c.Close)
+		clientID, serverID := socketIDs(t, tr, c)
+
+		// Each segment arrives twice, and its receiver drops the copy as old
+		// data.
+		removeDuplicates := addNetem(t, netlink.NetemQdiscAttrs{Duplicate: 100})
+		c.exchange(t)
+
+		for _, id := range []uint64{clientID, serverID} {
+			require.Eventually(t, func() bool {
+				s, ok := socketByID(tr, id)
+				return ok && s.TCP.Drops > 0
+			}, 5*time.Second, 10*time.Millisecond, "socket %d drops the copies it receives", id)
+		}
+
+		removeDuplicates()
+	})
+}
+
+func TestTracerCountsTheSYNRetriesOfAFailedConnectAttempt(t *testing.T) {
+	tr := newTestTracer(t)
+	events := newEventsReader(t, tr)
+
+	// As in the aborted attempt above, the SYN is dropped. The dial outlasts
+	// the initial 1 s retransmission timeout, so the SYN is sent again.
+	server := &net.TCPAddr{IP: net.ParseIP("10.99.0.3"), Port: 443}
+	testNetNS(t, func() {
+		lo, err := netlink.LinkByName("lo")
+		require.NoError(t, err)
+		dst := &net.IPNet{IP: server.IP, Mask: net.CIDRMask(32, 32)}
+		require.NoError(t, netlink.RouteAdd(&netlink.Route{LinkIndex: lo.Attrs().Index, Dst: dst}))
+
+		d := net.Dialer{
+			LocalAddr: &net.TCPAddr{IP: net.ParseIP(clientIP)},
+			Timeout:   1500 * time.Millisecond,
+		}
+		_, err = d.Dial("tcp4", server.String())
+		require.Error(t, err)
+	})
+
+	failed, _ := readFailure(t, events, server)
+	assert.Equal(t, uint64(1), failed.TCP.Retransmits, "one SYN retry, at 1 s")
+}

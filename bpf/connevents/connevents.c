@@ -196,6 +196,56 @@ read_payload_bytes(conn_record_t *rec, const struct sock *sk, const int state) {
     rec->bytes_received = received;
 }
 
+// total_rto arrived in 6.7.
+struct tcp_sock___total_rto {
+    u16 total_rto;
+};
+
+static __always_inline u32 read_total_rto(const struct tcp_sock *tp) {
+    const struct tcp_sock___total_rto *const t = (const struct tcp_sock___total_rto *)tp;
+    if (!bpf_core_field_exists(t->total_rto)) {
+        return 0;
+    }
+    return BPF_CORE_READ(t, total_rto);
+}
+
+// Since 6.18 a socket can count its drops in per-NUMA counters instead of
+// sk_drops.
+struct numa_drop_counters___obi {
+    atomic_t drops0;
+    atomic_t drops1;
+};
+
+struct sock___drop_counters {
+    struct numa_drop_counters___obi *sk_drop_counters;
+};
+
+// The segments the socket dropped on receive, read as sk_drops_read does.
+static __always_inline u32 read_drops(const struct sock *sk) {
+    const struct sock___drop_counters *const dsk = (const struct sock___drop_counters *)sk;
+    if (bpf_core_field_exists(dsk->sk_drop_counters)) {
+        const struct numa_drop_counters___obi *const ndc = BPF_CORE_READ(dsk, sk_drop_counters);
+        if (ndc) {
+            return BPF_CORE_READ(ndc, drops0.counter) + BPF_CORE_READ(ndc, drops1.counter);
+        }
+    }
+    return BPF_CORE_READ(sk, sk_drops.counter);
+}
+
+// The values tcp_get_info exports as tcpi_rtt, tcpi_rttvar, tcpi_min_rtt,
+// tcpi_total_retrans, tcpi_bytes_retrans and tcpi_total_rto.
+static __always_inline void read_tcp_health(conn_record_t *rec, const struct sock *sk) {
+    const struct tcp_sock *tp = (const struct tcp_sock *)sk;
+
+    rec->rtt_us = BPF_CORE_READ(tp, srtt_us) >> 3;
+    rec->rtt_var_us = BPF_CORE_READ(tp, mdev_us) >> 2;
+    rec->rtt_min_us = BPF_CORE_READ(tp, rtt_min.s[0].v);
+    rec->retransmits = BPF_CORE_READ(tp, total_retrans);
+    rec->retransmitted_bytes = BPF_CORE_READ(tp, bytes_retrans);
+    rec->rtos = read_total_rto(tp);
+    rec->drops = read_drops(sk);
+}
+
 static __always_inline void
 fill_record(conn_record_t *rec, struct sock *sk, const conn_state_t *st, const int state) {
     rec->id = bpf_get_socket_cookie(sk);
@@ -206,6 +256,7 @@ fill_record(conn_record_t *rec, struct sock *sk, const conn_state_t *st, const i
     rec->role_source = st->role_source;
     rec->owner = st->owner;
     read_payload_bytes(rec, sk, state);
+    read_tcp_health(rec, sk);
 }
 
 static __always_inline u8 close_reason(const struct sock *sk) {
@@ -349,6 +400,7 @@ static __always_inline void report_failure(struct sock *sk, const u8 role) {
         ev->rec.netns = sock_netns(sk);
         ev->rec.role = role;
         ev->rec.failure_reason = failure_reason(sk);
+        ev->rec.retransmits = BPF_CORE_READ((const struct tcp_sock *)sk, total_retrans);
         if (st) {
             ev->rec.owner = st->owner;
         }

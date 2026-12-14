@@ -78,14 +78,23 @@ typedef struct conn_state {
 
 // One connection, as the storage iterator writes it at each checkpoint and as
 // the close handler sends it when the socket closes. A connect attempt that
-// never established is sent with only its ends, netns, role, failure_reason
-// and owner.
+// never established is sent with only its ends, netns, role, failure_reason,
+// owner and retransmits, which count its handshake's retries.
 typedef struct conn_record {
     u64 id; // the socket cookie
     u64 opened_ns;
     u64 closed_ns; // 0 at a checkpoint
     u64 bytes_acked;
     u64 bytes_received;
+    // The socket's TCP health, as tcp_info reports it. The RTTs are in
+    // microseconds; the counters count since the socket opened.
+    u64 retransmitted_bytes;
+    u32 rtt_us;
+    u32 rtt_var_us;
+    u32 rtt_min_us;
+    u32 retransmits;
+    u32 rtos;
+    u32 drops;              // segments the socket dropped on receive
     connection_info_t conn; // s_* is the local end, d_* the remote one
     u32 netns;
     u8 role;

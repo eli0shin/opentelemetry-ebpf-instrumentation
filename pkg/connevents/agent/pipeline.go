@@ -6,6 +6,7 @@ package agent // import "go.opentelemetry.io/obi/pkg/connevents/agent"
 import (
 	"context"
 
+	"go.opentelemetry.io/obi/pkg/export/otel"
 	"go.opentelemetry.io/obi/pkg/internal/connevents"
 	"go.opentelemetry.io/obi/pkg/internal/connevents/export"
 	msgh "go.opentelemetry.io/obi/pkg/internal/helpers/msg"
@@ -15,7 +16,8 @@ import (
 )
 
 // buildPipeline connects the source to the Kubernetes and CIDR decorators,
-// which name each end as they name a flow's ends, and to the exporters.
+// which name each end as they name a flow's ends, and to the exporters: the
+// records as logs, and their RTTs and retransmits as metrics.
 func (a *ConnectionEvents) buildPipeline(ctx context.Context, src *source) (*swarm.Runner, error) {
 	swi := &swarm.Instancer{}
 
@@ -35,6 +37,8 @@ func (a *ConnectionEvents) buildPipeline(ctx context.Context, src *source) (*swa
 		swarm.WithID("LogsExporter"))
 	swi.Add(swarm.DirectInstance(export.PrinterProvider(a.cfg.ConnectionEvents.Print, decorated)),
 		swarm.WithID("Printer"))
+	swi.Add(otel.ConnectionMetricsExporterProvider(a.ctxInfo, &a.cfg.OTELMetrics, decorated),
+		swarm.WithID("MetricsExporter"))
 
 	return swi.Instance(ctx)
 }

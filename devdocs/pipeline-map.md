@@ -123,10 +123,15 @@ interval it reads the open connections with the eBPF storage iterator, and it ta
 connection and failed connect attempt from the ring buffer. The same ring buffer carries each
 client socket's first send when it is a TLS ClientHello, whose server name the tracker adds to that
 connection's records. It sends opened, checkpoint, closed, summary and failed records, which leave
-as logs through the OBI Collector receiver. The source also keeps a `connevents.ListenerInventory`
-of listening TCP sockets: it sends a `listener` record for each one the startup walk finds,
-another each time the ring buffer reports a socket starting or stopping listening, and a heartbeat
-record for each listener every idle heartbeat, so any window that long holds the whole inventory. Before the
+as logs through the OBI Collector receiver. Each record carries its connection's TCP health (RTT,
+retransmits, retransmission timeouts and receive drops), and a checkpoint also goes out when
+retransmits or drops moved. The `obi.connection.rtt` histogram and `obi.connection.retransmits`
+counter are built from the decorated records, labelled by the connection's ends, and leave through
+the receiver's metrics pipeline when one uses the same receiver. The source also keeps a
+`connevents.ListenerInventory` of listening TCP sockets: it sends a `listener` record for each one
+the startup walk finds, another each time the ring buffer reports a socket starting or stopping
+listening, and a heartbeat record for each listener every idle heartbeat, so any window that long
+holds the whole inventory. Before the
 tracker or the inventory sees a socket, the source names the pod, systemd unit or LXC container
 that owns it, from the cgroup of the process that opened, accepted or listened on it, so summaries
 fold by owner. It finds the cgroup by its ID, the inode number of its
@@ -146,4 +151,5 @@ flowchart TD
     K8S(Kubernetes<br/>decorator):::optional --> CIDRS
     CIDRS(CIDRs<br/>redecorator):::optional --> LOGS(OpenTelemetry<br/>logs<br/>export):::optional
     CIDRS --> EventPrinter(Event Printer):::optional
+    CIDRS --> METRICS(OpenTelemetry<br/>RTT and retransmit<br/>metrics export):::optional
 ```

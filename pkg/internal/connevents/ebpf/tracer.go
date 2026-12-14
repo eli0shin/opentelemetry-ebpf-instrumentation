@@ -14,6 +14,7 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/cilium/ebpf"
@@ -308,6 +309,15 @@ func parseRecord(rec *BpfConnRecordT) connevents.Socket {
 		BytesReceived: rec.BytesReceived,
 		CloseReason:   closeReason(rec.CloseReason),
 		FailureReason: failureReason(rec.FailureReason),
+		TCP: connevents.TCPStats{
+			RTT:                time.Duration(rec.RttUs) * time.Microsecond,
+			RTTVariation:       time.Duration(rec.RttVarUs) * time.Microsecond,
+			RTTMin:             time.Duration(rec.RttMinUs) * time.Microsecond,
+			Retransmits:        uint64(rec.Retransmits),
+			RetransmittedBytes: rec.RetransmittedBytes,
+			RTOs:               uint64(rec.Rtos),
+			Drops:              uint64(rec.Drops),
+		},
 	}
 	if rec.OpenedNs != 0 {
 		s.OpenedAt = timing.KernelTime(rec.OpenedNs)

@@ -18,11 +18,11 @@ const forgetAfterTicks = 2
 //
 // A connection alive at a checkpoint is reported individually: an opened
 // record at the first checkpoint that sees it, a checkpoint record whenever its
-// bytes moved or it has been idle for a heartbeat, and a closed record. A
-// connection that opens and closes between two checkpoints is folded into a
-// summary of its group, sent at the next checkpoint. A connect attempt that
-// never established is folded the same way into a failure record of its group
-// and reason.
+// bytes, retransmits or drops moved or it has been idle for a heartbeat, and a
+// closed record. A connection that opens and closes between two checkpoints is
+// folded into a summary of its group, sent at the next checkpoint. A connect
+// attempt that never established is folded the same way into a failure record
+// of its group and reason.
 //
 // Tracker is not safe for concurrent use.
 type Tracker struct {
@@ -50,6 +50,7 @@ type tracked struct {
 	// the counters at the connection's last record
 	acked    uint64
 	received uint64
+	tcp      TCPStats
 
 	idleTicks    int
 	lastSeenTick uint64
@@ -176,13 +177,12 @@ func (t *Tracker) ClientHello(h *ClientHello) {
 func (t *Tracker) checkpoint(now time.Time, s *Socket) *Record {
 	c, ok := t.conns[s.ID]
 	if !ok {
-		t.conns[s.ID] = &tracked{acked: s.BytesAcked, received: s.BytesReceived, lastSeenTick: t.tick}
+		t.conns[s.ID] = &tracked{acked: s.BytesAcked, received: s.BytesReceived, tcp: s.TCP, lastSeenTick: t.tick}
 		return t.opened(now, s)
 	}
 	c.lastSeenTick = t.tick
 
-	moved := s.BytesAcked != c.acked || s.BytesReceived != c.received
-	if !moved {
+	if !moved(s, c) {
 		c.idleTicks++
 		if c.idleTicks < t.heartbeatTicks {
 			return nil
@@ -190,8 +190,15 @@ func (t *Tracker) checkpoint(now time.Time, s *Socket) *Record {
 	}
 
 	r := t.individual(EventCheckpoint, now, s, c)
-	c.acked, c.received, c.idleTicks = s.BytesAcked, s.BytesReceived, 0
+	c.acked, c.received, c.tcp, c.idleTicks = s.BytesAcked, s.BytesReceived, s.TCP, 0
 	return r
+}
+
+// moved tells whether a connection's bytes, retransmits or drops moved since
+// its last record. A stalled connection that retransmits moves no bytes.
+func moved(s *Socket, last *tracked) bool {
+	return s.BytesAcked != last.acked || s.BytesReceived != last.received ||
+		s.TCP.Retransmits != last.tcp.Retransmits || s.TCP.Drops != last.tcp.Drops
 }
 
 // opened reports a connection's first record. Its deltas are the bytes since
@@ -202,7 +209,7 @@ func (t *Tracker) opened(now time.Time, s *Socket) *Record {
 	last := &tracked{}
 	preexisting := s.RoleSource == RoleSourceListener
 	if preexisting {
-		last.acked, last.received = s.BytesAcked, s.BytesReceived
+		last.acked, last.received, last.tcp = s.BytesAcked, s.BytesReceived, s.TCP
 	}
 
 	r := t.individual(EventOpened, now, s, last)
@@ -253,10 +260,23 @@ func (t *Tracker) individual(event EventName, now time.Time, s *Socket, last *tr
 	if s.Role == RoleServer {
 		lastFromClient, lastFromServer = last.received, last.acked
 	}
-	r.FromClient = Bytes{Delta: delta(s.bytesFromClient(), lastFromClient), Total: s.bytesFromClient()}
-	r.FromServer = Bytes{Delta: delta(s.bytesFromServer(), lastFromServer), Total: s.bytesFromServer()}
+	r.FromClient = counter(s.bytesFromClient(), lastFromClient)
+	r.FromServer = counter(s.bytesFromServer(), lastFromServer)
+	r.TCP = tcpHealth(&s.TCP, &last.tcp)
 
 	return r
+}
+
+func tcpHealth(now, last *TCPStats) TCPHealth {
+	return TCPHealth{
+		RTT:                now.RTT,
+		RTTVariation:       now.RTTVariation,
+		RTTMin:             now.RTTMin,
+		Retransmits:        counter(now.Retransmits, last.Retransmits),
+		RetransmittedBytes: counter(now.RetransmittedBytes, last.RetransmittedBytes),
+		RTOs:               counter(now.RTOs, last.RTOs),
+		Drops:              counter(now.Drops, last.Drops),
+	}
 }
 
 func (t *Tracker) fold(s *Socket) {
@@ -281,16 +301,22 @@ func (t *Tracker) fold(s *Socket) {
 
 	r.FromClient.Total += s.bytesFromClient()
 	r.FromServer.Total += s.bytesFromServer()
+	r.RTTs = append(r.RTTs, s.TCP.RTT)
 
 	// A connection opened since the previous checkpoint moved all its bytes in
 	// that interval. One open when the agent started, which closed before the
 	// first checkpoint, moved an unknown share of them since the agent started,
-	// so its deltas are 0, as an opened record's would be.
+	// so its deltas are 0, as an opened record's would be. The same goes for
+	// its TCP counters.
 	if s.RoleSource == RoleSourceListener {
 		return
 	}
 	r.FromClient.Delta += s.bytesFromClient()
 	r.FromServer.Delta += s.bytesFromServer()
+	r.TCP.Retransmits.Delta += s.TCP.Retransmits
+	r.TCP.RetransmittedBytes.Delta += s.TCP.RetransmittedBytes
+	r.TCP.RTOs.Delta += s.TCP.RTOs
+	r.TCP.Drops.Delta += s.TCP.Drops
 }
 
 func (t *Tracker) foldFailure(s *Socket) {
@@ -302,6 +328,7 @@ func (t *Tracker) foldFailure(s *Socket) {
 		t.failures[key] = r
 	}
 	r.Count++
+	r.SYNRetransmits += s.TCP.Retransmits
 }
 
 // flush returns the folded records, stamped with now, and empties folded.
@@ -324,6 +351,10 @@ func (t *Tracker) openedAt(s *Socket) time.Time {
 
 func (t *Tracker) duration(s *Socket) time.Duration {
 	return max(0, s.ClosedAt.Sub(t.openedAt(s)))
+}
+
+func counter(now, last uint64) Counter {
+	return Counter{Delta: delta(now, last), Total: now}
 }
 
 // delta guards against a counter that went backwards, which the kernel's

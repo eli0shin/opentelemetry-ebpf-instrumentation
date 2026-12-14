@@ -81,8 +81,8 @@ func TestFirstCheckpointOpensAConnectionWithItsBytesSinceTheHandshake(t *testing
 	assert.Equal(t, RoleSourceHandshake, r.RoleSource)
 	assert.False(t, r.Preexisting)
 	assert.Equal(t, start.Add(10*time.Second), r.OpenedAt)
-	assert.Equal(t, Bytes{Delta: 100, Total: 100}, r.FromClient)
-	assert.Equal(t, Bytes{Delta: 200, Total: 200}, r.FromServer)
+	assert.Equal(t, Counter{Delta: 100, Total: 100}, r.FromClient)
+	assert.Equal(t, Counter{Delta: 200, Total: 200}, r.FromServer)
 
 	assert.Equal(t, "10.0.0.1", r.Attrs.SrcAddr.IP().String(), "the client is the source")
 	assert.Equal(t, uint16(40000), r.Attrs.SrcPort)
@@ -98,8 +98,8 @@ func TestServerSocketStatesBytesFromTheConnectionsPointOfView(t *testing.T) {
 	require.Len(t, records, 1)
 	r := records[0]
 	assert.Equal(t, RoleServer, r.Role)
-	assert.Equal(t, Bytes{Delta: 50, Total: 50}, r.FromClient)
-	assert.Equal(t, Bytes{Delta: 300, Total: 300}, r.FromServer)
+	assert.Equal(t, Counter{Delta: 50, Total: 50}, r.FromClient)
+	assert.Equal(t, Counter{Delta: 300, Total: 300}, r.FromServer)
 	assert.Equal(t, "10.0.0.1", r.Attrs.SrcAddr.IP().String())
 	assert.Equal(t, uint16(40000), r.Attrs.SrcPort)
 	assert.Equal(t, "10.0.0.2", r.Attrs.DstAddr.IP().String())
@@ -120,8 +120,8 @@ func TestConnectionOpenAtStartupOpensWithZeroDeltas(t *testing.T) {
 	assert.True(t, r.Preexisting)
 	assert.Equal(t, RoleSourceListener, r.RoleSource)
 	assert.Equal(t, start, r.OpenedAt, "opened at the agent's start")
-	assert.Equal(t, Bytes{Delta: 0, Total: 5000}, r.FromClient)
-	assert.Equal(t, Bytes{Delta: 0, Total: 7000}, r.FromServer)
+	assert.Equal(t, Counter{Delta: 0, Total: 5000}, r.FromClient)
+	assert.Equal(t, Counter{Delta: 0, Total: 7000}, r.FromServer)
 }
 
 func TestCheckpointCarriesBytesSincePreviousRecord(t *testing.T) {
@@ -134,8 +134,8 @@ func TestCheckpointCarriesBytesSincePreviousRecord(t *testing.T) {
 	r := records[0]
 	assert.Equal(t, EventCheckpoint, r.Event)
 	assert.Equal(t, tickAt(2), r.Time)
-	assert.Equal(t, Bytes{Delta: 50, Total: 150}, r.FromClient)
-	assert.Equal(t, Bytes{Delta: 60, Total: 260}, r.FromServer)
+	assert.Equal(t, Counter{Delta: 50, Total: 150}, r.FromClient)
+	assert.Equal(t, Counter{Delta: 60, Total: 260}, r.FromServer)
 }
 
 func TestIdleConnectionSendsAHeartbeatEveryFiveMinutes(t *testing.T) {
@@ -149,7 +149,7 @@ func TestIdleConnectionSendsAHeartbeatEveryFiveMinutes(t *testing.T) {
 	records := tr.Tick(tickAt(6), []Socket{clientSocket(1, 100, 200)})
 	require.Len(t, records, 1)
 	assert.Equal(t, EventCheckpoint, records[0].Event)
-	assert.Equal(t, Bytes{Delta: 0, Total: 100}, records[0].FromClient)
+	assert.Equal(t, Counter{Delta: 0, Total: 100}, records[0].FromClient)
 
 	assert.Empty(t, tr.Tick(tickAt(7), []Socket{clientSocket(1, 100, 200)}), "the heartbeat restarts the idle count")
 }
@@ -177,8 +177,8 @@ func TestReportedConnectionClosesWithBytesSinceItsLastRecord(t *testing.T) {
 	require.NotNil(t, r)
 	assert.Equal(t, EventClosed, r.Event)
 	assert.Equal(t, tickAt(2).Add(30*time.Second), r.Time)
-	assert.Equal(t, Bytes{Delta: 20, Total: 170}, r.FromClient)
-	assert.Equal(t, Bytes{Delta: 40, Total: 300}, r.FromServer)
+	assert.Equal(t, Counter{Delta: 20, Total: 170}, r.FromClient)
+	assert.Equal(t, Counter{Delta: 40, Total: 300}, r.FromServer)
 	assert.Equal(t, 140*time.Second, r.Duration)
 	assert.Equal(t, CloseReasonNormal, r.CloseReason)
 
@@ -219,8 +219,8 @@ func TestShortConnectionsFoldIntoASummaryAtTheNextCheckpoint(t *testing.T) {
 	assert.Equal(t, 2*time.Second, r.DurationMin)
 	assert.Equal(t, 5*time.Second, r.DurationMax)
 	assert.Equal(t, 7*time.Second, r.DurationSum)
-	assert.Equal(t, Bytes{Delta: 40, Total: 40}, r.FromClient)
-	assert.Equal(t, Bytes{Delta: 60, Total: 60}, r.FromServer)
+	assert.Equal(t, Counter{Delta: 40, Total: 40}, r.FromClient)
+	assert.Equal(t, Counter{Delta: 60, Total: 60}, r.FromServer)
 	assert.Equal(t, "10.0.0.1", r.Attrs.SrcAddr.IP().String())
 	assert.Zero(t, r.Attrs.SrcPort, "a summary has no client port")
 	assert.Zero(t, r.ID)
@@ -240,8 +240,8 @@ func TestSummaryGroupsTheTwoRolesApart(t *testing.T) {
 	require.Len(t, records, 2)
 	assert.NotEqual(t, records[0].Role, records[1].Role)
 	for _, r := range records {
-		assert.Equal(t, Bytes{Delta: 10, Total: 10}, r.FromClient)
-		assert.Equal(t, Bytes{Delta: 20, Total: 20}, r.FromServer)
+		assert.Equal(t, Counter{Delta: 10, Total: 10}, r.FromClient)
+		assert.Equal(t, Counter{Delta: 20, Total: 20}, r.FromServer)
 	}
 }
 
@@ -408,8 +408,8 @@ func TestConnectionOpenAtStartupThatClosesBeforeTheFirstCheckpointFoldsWithZeroD
 	require.Len(t, records, 1)
 	r := records[0]
 	assert.Equal(t, EventSummary, r.Event)
-	assert.Equal(t, Bytes{Delta: 0, Total: 5000}, r.FromClient)
-	assert.Equal(t, Bytes{Delta: 0, Total: 7000}, r.FromServer)
+	assert.Equal(t, Counter{Delta: 0, Total: 5000}, r.FromClient)
+	assert.Equal(t, Counter{Delta: 0, Total: 7000}, r.FromServer)
 	assert.Equal(t, 10*time.Second, r.DurationSum, "it counts from the agent's start")
 }
 
@@ -562,4 +562,143 @@ func TestServerNameOfAConnectionNeverSeenIsForgotten(t *testing.T) {
 
 	tr.Tick(tickAt(2), nil)
 	assert.Empty(t, tr.serverNames)
+}
+
+// withTCP is s with the given TCP health.
+func withTCP(s Socket, tcp TCPStats) Socket {
+	s.TCP = tcp
+	return s
+}
+
+// retransmitting is a socket's TCP health after n retransmits of 100 bytes
+// each, one of them by timeout, and drops segments dropped on receive.
+func retransmitting(n, drops uint64) TCPStats {
+	return TCPStats{
+		RTT:                2 * time.Millisecond,
+		RTTVariation:       500 * time.Microsecond,
+		RTTMin:             time.Millisecond,
+		Retransmits:        n,
+		RetransmittedBytes: 100 * n,
+		RTOs:               min(n, 1),
+		Drops:              drops,
+	}
+}
+
+func TestOpenedRecordCarriesTheTCPHealthSinceTheHandshake(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+
+	records := tr.Tick(tickAt(1), []Socket{withTCP(clientSocket(1, 100, 200), retransmitting(2, 3))})
+
+	require.Len(t, records, 1)
+	assert.Equal(t, TCPHealth{
+		RTT:                2 * time.Millisecond,
+		RTTVariation:       500 * time.Microsecond,
+		RTTMin:             time.Millisecond,
+		Retransmits:        Counter{Delta: 2, Total: 2},
+		RetransmittedBytes: Counter{Delta: 200, Total: 200},
+		RTOs:               Counter{Delta: 1, Total: 1},
+		Drops:              Counter{Delta: 3, Total: 3},
+	}, records[0].TCP)
+}
+
+func TestConnectionOpenAtStartupOpensWithZeroTCPDeltas(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	s := withTCP(clientSocket(1, 5000, 7000), retransmitting(4, 5))
+	s.RoleSource = RoleSourceListener
+
+	records := tr.Tick(start, []Socket{s})
+
+	require.Len(t, records, 1)
+	assert.Equal(t, Counter{Delta: 0, Total: 4}, records[0].TCP.Retransmits)
+	assert.Equal(t, Counter{Delta: 0, Total: 400}, records[0].TCP.RetransmittedBytes)
+	assert.Equal(t, Counter{Delta: 0, Total: 1}, records[0].TCP.RTOs)
+	assert.Equal(t, Counter{Delta: 0, Total: 5}, records[0].TCP.Drops)
+}
+
+func TestCheckpointAndCloseCarryTCPCountersSinceThePreviousRecord(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	tr.Tick(tickAt(1), []Socket{withTCP(clientSocket(1, 100, 200), retransmitting(1, 1))})
+
+	records := tr.Tick(tickAt(2), []Socket{withTCP(clientSocket(1, 150, 260), retransmitting(3, 4))})
+	require.Len(t, records, 1)
+	assert.Equal(t, Counter{Delta: 2, Total: 3}, records[0].TCP.Retransmits)
+	assert.Equal(t, Counter{Delta: 200, Total: 300}, records[0].TCP.RetransmittedBytes)
+	assert.Equal(t, Counter{Delta: 0, Total: 1}, records[0].TCP.RTOs)
+	assert.Equal(t, Counter{Delta: 3, Total: 4}, records[0].TCP.Drops)
+
+	r := tr.Close(closedAt(withTCP(clientSocket(1, 170, 300), retransmitting(6, 4)), tickAt(2).Add(time.Second), CloseReasonNormal))
+	require.NotNil(t, r)
+	assert.Equal(t, Counter{Delta: 3, Total: 6}, r.TCP.Retransmits)
+	assert.Equal(t, Counter{Delta: 0, Total: 4}, r.TCP.Drops)
+	assert.Equal(t, 2*time.Millisecond, r.TCP.RTT)
+}
+
+func TestStalledConnectionChecksInWhenItRetransmits(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	tr.Tick(tickAt(1), []Socket{clientSocket(1, 100, 200)})
+
+	records := tr.Tick(tickAt(2), []Socket{withTCP(clientSocket(1, 100, 200), retransmitting(2, 0))})
+
+	require.Len(t, records, 1, "retransmits moved, though no bytes did")
+	assert.Equal(t, EventCheckpoint, records[0].Event)
+	assert.Equal(t, Counter{Delta: 0, Total: 100}, records[0].FromClient)
+	assert.Equal(t, Counter{Delta: 2, Total: 2}, records[0].TCP.Retransmits)
+
+	assert.Empty(t, tr.Tick(tickAt(3), []Socket{withTCP(clientSocket(1, 100, 200), retransmitting(2, 0))}),
+		"nothing moved since")
+}
+
+func TestConnectionDroppingSegmentsChecksIn(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	tr.Tick(tickAt(1), []Socket{clientSocket(1, 100, 200)})
+
+	records := tr.Tick(tickAt(2), []Socket{withTCP(clientSocket(1, 100, 200), retransmitting(0, 7))})
+
+	require.Len(t, records, 1, "drops moved, though no bytes did")
+	assert.Equal(t, Counter{Delta: 7, Total: 7}, records[0].TCP.Drops)
+}
+
+func TestSummarySumsTheTCPDeltasAndKeepsEachRTT(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+
+	first := withTCP(clientSocket(1, 10, 20), retransmitting(1, 2))
+	first.TCP.RTT = 3 * time.Millisecond
+	tr.Close(closedAt(first, start.Add(10*time.Second), CloseReasonNormal))
+
+	second := withTCP(clientSocket(2, 10, 20), retransmitting(2, 0))
+	second.LocalPort = 40001
+	second.TCP.RTT = 5 * time.Millisecond
+	tr.Close(closedAt(second, start.Add(20*time.Second), CloseReasonNormal))
+
+	preexisting := withTCP(clientSocket(3, 10, 20), retransmitting(8, 8))
+	preexisting.LocalPort = 40002
+	preexisting.RoleSource = RoleSourceListener
+	preexisting.TCP.RTT = 4 * time.Millisecond
+	tr.Close(closedAt(preexisting, start.Add(30*time.Second), CloseReasonNormal))
+
+	records := tr.Tick(tickAt(1), nil)
+
+	require.Len(t, records, 1)
+	r := records[0]
+	assert.Equal(t, uint64(3), r.Count)
+	assert.Equal(t, uint64(3), r.TCP.Retransmits.Delta, "a connection open at startup adds no deltas")
+	assert.Equal(t, uint64(300), r.TCP.RetransmittedBytes.Delta)
+	assert.Equal(t, uint64(2), r.TCP.RTOs.Delta)
+	assert.Equal(t, uint64(2), r.TCP.Drops.Delta)
+	assert.Equal(t, []time.Duration{3 * time.Millisecond, 5 * time.Millisecond, 4 * time.Millisecond}, r.RTTs)
+}
+
+func TestFailedAttemptsSumTheirSYNRetransmits(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	for port, retries := range map[uint16]uint64{40000: 2, 40001: 3} {
+		s := failedAttempt(port, 443, FailureReasonTimedOut)
+		s.TCP.Retransmits = retries
+		tr.Close(s)
+	}
+
+	records := tr.Tick(tickAt(1), nil)
+
+	require.Len(t, records, 1)
+	assert.Equal(t, uint64(2), records[0].Count)
+	assert.Equal(t, uint64(5), records[0].SYNRetransmits)
 }
