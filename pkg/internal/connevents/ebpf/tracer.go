@@ -38,6 +38,9 @@ const (
 	clientHelloSize = int(unsafe.Sizeof(BpfConnClientHelloEventT{}))
 )
 
+// attachKprobe is a variable so tests can refuse the kprobes.
+var attachKprobe = kprobe.Attach
+
 func tlog() *slog.Logger {
 	return slog.With("component", "connevents.Tracer")
 }
@@ -52,9 +55,11 @@ type Tracer struct {
 	checkpoint *link.Iter
 }
 
-// NewTracer loads the BPF object, attaches the tracepoint and the accept probe,
+// NewTracer loads the BPF object, attaches the tracepoint and the kprobes,
 // then walks the sockets already open. The probes attach first, so no
 // connection can open, or be accepted, between the walk and the probes unseen.
+// A refused kprobe only loses what it adds (TLS server names, accept-side
+// owners), so it's logged and the tracer runs without it.
 func NewTracer(cfg *config.EBPFTracer) (*Tracer, error) {
 	log := tlog()
 	if err := rlimit.RemoveMemlock(); err != nil {
@@ -89,18 +94,8 @@ func (t *Tracer) attach() error {
 		return fmt.Errorf("attaching the inet_sock_set_state tracepoint: %w", err)
 	}
 
-	if err := t.attachSendmsg(); err != nil {
-		return err
-	}
-
-	// The kernel's default maxactive, max(10, 2 * possible CPUs), on purpose:
-	// a larger one needs tracefs, which some hosts don't mount. A thread blocked
-	// in accept() holds an instance, so a burst beyond it leaves those accepted
-	// sockets without an owner.
-	t.accept, err = kprobe.Attach("inet_csk_accept", t.objects.ObiConneventsKretprobeInetCskAccept, true)
-	if err != nil {
-		return fmt.Errorf("attaching the inet_csk_accept return probe: %w", err)
-	}
+	t.attachSendmsg()
+	t.attachAccept()
 
 	// Listener passes before established passes: the established passes take
 	// each socket's role from the listeners the first passes recorded.
@@ -130,20 +125,39 @@ func (t *Tracer) attach() error {
 // into its caller. Talos's LTO kernel inlines tcp_sendmsg into inet_sendmsg,
 // and on OrbStack's kernel tcp_sendmsg_locked never fires (upstream #275). The
 // first probe to see a socket's first send reports it, so it reports once.
-func (t *Tracer) attachSendmsg() error {
-	sendmsg, err := kprobe.Attach("tcp_sendmsg", t.objects.ObiConneventsKprobeTcpSendmsg, false)
-	if err != nil {
-		return fmt.Errorf("attaching the tcp_sendmsg kprobe: %w", err)
-	}
-	t.sendmsg = append(t.sendmsg, sendmsg)
+func (t *Tracer) attachSendmsg() {
+	sendmsg, sendmsgErr := attachKprobe("tcp_sendmsg", t.objects.ObiConneventsKprobeTcpSendmsg, false)
+	locked, lockedErr := attachKprobe("tcp_sendmsg_locked", t.objects.ObiConneventsKprobeTcpSendmsg, false)
 
-	locked, err := kprobe.Attach("tcp_sendmsg_locked", t.objects.ObiConneventsKprobeTcpSendmsg, false)
-	if err != nil {
-		t.log.Warn("can't attach the tcp_sendmsg_locked kprobe: TLS server names are missing where the kernel inlines tcp_sendmsg", "error", err)
-		return nil
+	if sendmsgErr == nil {
+		t.sendmsg = append(t.sendmsg, sendmsg)
 	}
-	t.sendmsg = append(t.sendmsg, locked)
-	return nil
+	if lockedErr == nil {
+		t.sendmsg = append(t.sendmsg, locked)
+	}
+
+	switch {
+	case sendmsgErr != nil && lockedErr != nil:
+		t.log.Warn("can't attach the TCP send kprobes: connections have no TLS server names",
+			"error", errors.Join(sendmsgErr, lockedErr))
+	case sendmsgErr != nil:
+		t.log.Warn("can't attach the tcp_sendmsg kprobe: TLS server names are missing where the kernel inlines tcp_sendmsg_locked", "error", sendmsgErr)
+	case lockedErr != nil:
+		t.log.Warn("can't attach the tcp_sendmsg_locked kprobe: TLS server names are missing where the kernel inlines tcp_sendmsg", "error", lockedErr)
+	}
+}
+
+// attachAccept keeps the kernel's default maxactive, max(10, 2 * possible
+// CPUs), on purpose: a larger one needs tracefs, which some hosts don't mount.
+// A thread blocked in accept() holds an instance, so a burst beyond it leaves
+// those accepted sockets without an owner.
+func (t *Tracer) attachAccept() {
+	accept, err := attachKprobe("inet_csk_accept", t.objects.ObiConneventsKretprobeInetCskAccept, true)
+	if err != nil {
+		t.log.Warn("can't attach the inet_csk_accept return probe: accepted connections have no owner", "error", err)
+		return
+	}
+	t.accept = accept
 }
 
 func runIter(opts link.IterOptions) error {
