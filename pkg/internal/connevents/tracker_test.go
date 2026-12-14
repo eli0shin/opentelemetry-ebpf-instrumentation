@@ -303,6 +303,19 @@ func TestSummaryFoldsAContainerWithoutAKnownPodByItsContainer(t *testing.T) {
 	assert.Equal(t, map[string]uint64{"c1": 2, "c2": 1}, counts)
 }
 
+func TestSummaryFoldsDockerInsideAnLXCContainerAsTheLXCContainer(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	tr.Close(ownedSocket(1, 100, "immich", OwnerNames{ContainerID: "c1", Unit: "lxc/147"}))
+	tr.Close(ownedSocket(2, 200, "postgres", OwnerNames{ContainerID: "c2", Unit: "lxc/147"}))
+
+	records := tr.Tick(tickAt(1), nil)
+
+	require.Len(t, records, 1, "the LXC container's Docker containers fold into one row")
+	assert.Equal(t, uint64(2), records[0].Count)
+	assert.Equal(t, OwnerNames{Unit: "lxc/147"}, records[0].OwnerNames)
+	assert.Equal(t, Owner{}, records[0].Owner)
+}
+
 func TestSummaryFoldsAnUnnamedOwnerByItsProcess(t *testing.T) {
 	tr := NewTracker(start, interval, heartbeat)
 	tr.Close(ownedSocket(1, 100, "curl", OwnerNames{}))

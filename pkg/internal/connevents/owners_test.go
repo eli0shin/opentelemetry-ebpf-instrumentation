@@ -41,6 +41,14 @@ func TestNamesFromCgroupPath(t *testing.T) {
 		path: "/lxc/101/ns/system.slice/nginx.service",
 		want: OwnerNames{Unit: "lxc/101"},
 	}, {
+		name: "Docker container inside an LXC container",
+		path: "/lxc/147/ns/system.slice/docker-" + testContainerID + ".scope",
+		want: OwnerNames{ContainerID: testContainerID, Unit: "lxc/147"},
+	}, {
+		name: "Docker container on a systemd host",
+		path: "/system.slice/docker-" + testContainerID + ".scope",
+		want: OwnerNames{ContainerID: testContainerID, Unit: "docker-" + testContainerID + ".scope"},
+	}, {
 		name: "Talos system service",
 		path: "/system/runtime",
 		want: OwnerNames{},

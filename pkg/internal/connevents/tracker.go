@@ -72,8 +72,10 @@ type failureKey struct {
 	reason FailureReason
 }
 
-// ownerKey is who a group belongs to: the pod, else the container when its
-// pod isn't known, else the systemd unit or LXC container, else the process.
+// ownerKey is who a group belongs to: the pod, else the systemd unit or LXC
+// container, else the container when its pod isn't known, else the process.
+// The unit comes before the container so that Docker inside an LXC container
+// folds as the LXC container.
 type ownerKey struct {
 	podNamespace string
 	podName      string
@@ -88,10 +90,10 @@ func ownerOf(s *Socket) ownerKey {
 	switch {
 	case n.PodName != "":
 		return ownerKey{podNamespace: n.PodNamespace, podName: n.PodName}
-	case n.ContainerID != "":
-		return ownerKey{containerID: n.ContainerID}
 	case n.Unit != "":
 		return ownerKey{unit: n.Unit}
+	case n.ContainerID != "":
+		return ownerKey{containerID: n.ContainerID}
 	default:
 		return ownerKey{pid: s.Owner.PID, comm: s.Owner.Comm}
 	}
