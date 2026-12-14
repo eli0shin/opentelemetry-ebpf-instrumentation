@@ -245,6 +245,45 @@ func TestSummaryGroupsTheTwoRolesApart(t *testing.T) {
 	}
 }
 
+func TestSummaryGroupsEachOwnerApart(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	curl := Owner{PID: 100, Comm: "curl", CgroupID: 7}
+	wget := Owner{PID: 200, Comm: "wget", CgroupID: 7}
+	for id, owner := range []Owner{curl, curl, wget} {
+		s := clientSocket(uint64(id), 10, 20)
+		s.Owner = owner
+		tr.Close(closedAt(s, start.Add(20*time.Second), CloseReasonNormal))
+	}
+
+	records := tr.Tick(tickAt(1), nil)
+
+	require.Len(t, records, 2)
+	counts := map[Owner]uint64{}
+	for _, r := range records {
+		counts[r.Owner] = r.Count
+	}
+	assert.Equal(t, map[Owner]uint64{curl: 2, wget: 1}, counts)
+}
+
+func TestIndividualRecordsCarryTheirOwner(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	s := serverSocket(1, 100, 200)
+	opened := tr.Tick(tickAt(1), []Socket{s})
+	require.Len(t, opened, 1)
+	assert.Equal(t, Owner{}, opened[0].Owner, "the accepting task isn't known yet")
+
+	// The accepting task reaches the socket's storage after the first checkpoint.
+	s.Owner = Owner{PID: 42, Comm: "nginx", CgroupID: 9}
+	s.BytesAcked = 300
+	checkpoint := tr.Tick(tickAt(2), []Socket{s})
+	require.Len(t, checkpoint, 1)
+	assert.Equal(t, s.Owner, checkpoint[0].Owner)
+
+	closed := tr.Close(closedAt(s, tickAt(3), CloseReasonNormal))
+	require.NotNil(t, closed)
+	assert.Equal(t, s.Owner, closed.Owner)
+}
+
 func TestConnectionMissingFromTwoCheckpointsIsForgotten(t *testing.T) {
 	tr := NewTracker(start, interval, heartbeat)
 	tr.Tick(tickAt(1), []Socket{clientSocket(1, 100, 200)})

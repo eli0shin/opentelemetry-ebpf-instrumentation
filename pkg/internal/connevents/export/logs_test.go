@@ -190,3 +190,45 @@ func TestRecordCarriesTheTLSServerName(t *testing.T) {
 
 	assert.Equal(t, "grafana.home.arpa", lr.Attributes().AsRaw()["tls.client.server_name"])
 }
+
+func TestOwnerAttributes(t *testing.T) {
+	lr := onlyRecord(t, Logs([]*connevents.Record{{
+		Event: connevents.EventCheckpoint,
+		Time:  at,
+		Attrs: ends("10.0.0.1", "10.0.0.2", 40000, 443),
+		Role:  connevents.RoleClient,
+		Owner: connevents.Owner{PID: 1234, Comm: "curl", CgroupID: 99},
+		OwnerNames: connevents.OwnerNames{
+			ContainerID:  "40c03570b6f4c30bc8d69923d37ee698f5cfcced92c7b7df1c47f6f7887378a9",
+			PodName:      "web-abc",
+			PodNamespace: "default",
+		},
+	}}))
+
+	m := lr.Attributes().AsRaw()
+	assert.Equal(t, int64(1234), m["process.pid"])
+	assert.Equal(t, "curl", m["process.executable.name"])
+	assert.Equal(t, "40c03570b6f4c30bc8d69923d37ee698f5cfcced92c7b7df1c47f6f7887378a9", m["container.id"])
+	assert.Equal(t, "web-abc", m["k8s.pod.name"])
+	assert.Equal(t, "default", m["k8s.namespace.name"])
+	assert.NotContains(t, m, "systemd.unit")
+}
+
+func TestUnitOwnerAttributes(t *testing.T) {
+	lr := onlyRecord(t, Logs([]*connevents.Record{{
+		Event:      connevents.EventSummary,
+		Time:       at,
+		Attrs:      ends("10.0.0.1", "10.0.0.2", 0, 443),
+		Role:       connevents.RoleServer,
+		Owner:      connevents.Owner{PID: 77, Comm: "sshd", CgroupID: 5},
+		OwnerNames: connevents.OwnerNames{Unit: "ssh.service"},
+	}}))
+
+	m := lr.Attributes().AsRaw()
+	assert.Equal(t, int64(77), m["process.pid"])
+	assert.Equal(t, "sshd", m["process.executable.name"])
+	assert.Equal(t, "ssh.service", m["systemd.unit"])
+	for _, k := range []string{"container.id", "k8s.pod.name", "k8s.namespace.name"} {
+		assert.NotContains(t, m, k)
+	}
+}

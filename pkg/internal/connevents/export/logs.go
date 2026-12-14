@@ -78,6 +78,8 @@ func putAttributes(m pcommon.Map, r *connevents.Record) {
 		}
 	}
 
+	putOwner(m, r)
+
 	switch r.Event {
 	case connevents.EventFailed:
 		putFailure(m, r)
@@ -95,6 +97,25 @@ func putBytes(m pcommon.Map, r *connevents.Record) {
 	m.PutInt("bytes.from_client.total", int64(r.FromClient.Total))
 	m.PutInt("bytes.from_server.delta", int64(r.FromServer.Delta))
 	m.PutInt("bytes.from_server.total", int64(r.FromServer.Total))
+}
+
+// putOwner sets the process, pod and unit that own the reporting socket, when
+// they are known.
+func putOwner(m pcommon.Map, r *connevents.Record) {
+	if r.Owner.PID != 0 {
+		m.PutInt("process.pid", int64(r.Owner.PID))
+	}
+	putNonEmpty(m, "process.executable.name", r.Owner.Comm)
+	putNonEmpty(m, "container.id", r.OwnerNames.ContainerID)
+	putNonEmpty(m, "k8s.pod.name", r.OwnerNames.PodName)
+	putNonEmpty(m, "k8s.namespace.name", r.OwnerNames.PodNamespace)
+	putNonEmpty(m, "systemd.unit", r.OwnerNames.Unit)
+}
+
+func putNonEmpty(m pcommon.Map, key, value string) {
+	if value != "" {
+		m.PutStr(key, value)
+	}
 }
 
 func putIndividual(m pcommon.Map, r *connevents.Record) {

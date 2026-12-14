@@ -9,7 +9,10 @@ import (
 	"crypto/tls"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
+	"golang.org/x/sys/unix"
 
 	"go.opentelemetry.io/obi/pkg/config"
 	"go.opentelemetry.io/obi/pkg/ebpf/ringbuf"
@@ -193,6 +197,41 @@ func readCloses(t *testing.T, events *ringbuf.Reader, ids ...uint64) (map[uint64
 	return closed, hellos
 }
 
+// initialPIDNamespace is the kernel's fixed inode of the initial PID namespace
+// (PROC_PID_INIT_INO).
+const initialPIDNamespace = "pid:[4026531836]"
+
+// selfOwner is the owner the tracer records for a socket this test process
+// opened, accepted or held.
+func selfOwner(t *testing.T) connevents.Owner {
+	t.Helper()
+	pidNS, err := os.Readlink("/proc/self/ns/pid")
+	require.NoError(t, err)
+	require.Equal(t, initialPIDNamespace, pidNS,
+		"the tracer records host PIDs, so run the test in the host's PID namespace (docker run --pid=host)")
+
+	comm, err := os.ReadFile("/proc/self/comm")
+	require.NoError(t, err)
+
+	cgroups, err := os.ReadFile("/proc/self/cgroup")
+	require.NoError(t, err)
+	var cgroupPath string
+	for line := range strings.Lines(string(cgroups)) {
+		if p, ok := strings.CutPrefix(line, "0::"); ok {
+			cgroupPath = strings.TrimSpace(p)
+		}
+	}
+	require.NotEmpty(t, cgroupPath, "the test runs on cgroup v2")
+	var cgroup unix.Stat_t
+	require.NoError(t, unix.Stat(filepath.Join("/sys/fs/cgroup", cgroupPath), &cgroup))
+
+	return connevents.Owner{
+		PID:      uint32(os.Getpid()),
+		Comm:     strings.TrimSpace(string(comm)),
+		CgroupID: cgroup.Ino,
+	}
+}
+
 func TestTracerFindsConnectionsOpenAtStartup(t *testing.T) {
 	var c *conn
 	testNetNS(t, func() {
@@ -211,6 +250,10 @@ func TestTracerFindsConnectionsOpenAtStartup(t *testing.T) {
 	assert.Equal(t, connevents.RoleSourceListener, server.RoleSource)
 	assert.True(t, client.OpenedAt.IsZero())
 	assert.True(t, server.OpenedAt.IsZero())
+
+	owner := selfOwner(t)
+	assert.Equal(t, owner, client.Owner, "the walk records the task holding the socket")
+	assert.Equal(t, owner, server.Owner, "the walk records the task holding the socket")
 }
 
 func TestTracerFollowsConnectionsFromHandshakeToClose(t *testing.T) {
@@ -231,6 +274,10 @@ func TestTracerFollowsConnectionsFromHandshakeToClose(t *testing.T) {
 	assert.Equal(t, connevents.RoleSourceHandshake, server.RoleSource)
 	assert.WithinDuration(t, time.Now(), client.OpenedAt, 10*time.Second)
 
+	owner := selfOwner(t)
+	assert.Equal(t, owner, client.Owner, "the connecting task owns the client")
+	assert.Equal(t, owner, server.Owner, "the accepting task owns the server")
+
 	c.Close()
 
 	closed, _ := readCloses(t, events, client.ID, server.ID)
@@ -241,6 +288,8 @@ func TestTracerFollowsConnectionsFromHandshakeToClose(t *testing.T) {
 	assert.Equal(t, connevents.CloseReasonNormal, closedClient.CloseReason)
 	assert.Equal(t, connevents.CloseReasonNormal, closedServer.CloseReason)
 	assert.False(t, closedClient.ClosedAt.Before(closedClient.OpenedAt))
+	assert.Equal(t, owner, closedClient.Owner)
+	assert.Equal(t, owner, closedServer.Owner)
 
 	sockets, err := tr.Checkpoint()
 	require.NoError(t, err)
@@ -402,6 +451,7 @@ func TestTracerReportsARefusedConnectAttempt(t *testing.T) {
 	assert.Equal(t, clientIP, failed.LocalAddr.IP().String())
 	assert.Equal(t, serverIP, failed.RemoteAddr.IP().String())
 	assert.NotZero(t, failed.NetNS)
+	assert.Equal(t, selfOwner(t), failed.Owner, "the connecting task owns the attempt")
 
 	sockets, err := tr.Checkpoint()
 	require.NoError(t, err)
@@ -521,4 +571,71 @@ func TestTracerSkipsAFirstSendThatIsNoClientHello(t *testing.T) {
 
 	_, hellos := readCloses(t, events, clientID, serverID)
 	assert.Empty(t, hellos)
+}
+
+// cookie is the kernel's socket cookie of c, which the tracer uses as its id.
+func cookie(t *testing.T, c *net.TCPConn) uint64 {
+	t.Helper()
+	raw, err := c.SyscallConn()
+	require.NoError(t, err)
+	var id uint64
+	var sockErr error
+	require.NoError(t, raw.Control(func(fd uintptr) {
+		id, sockErr = unix.GetsockoptUint64(int(fd), unix.SOL_SOCKET, unix.SO_COOKIE)
+	}))
+	require.NoError(t, sockErr)
+	return id
+}
+
+func TestTracerOwnsAConnectionThatClosesBeforeAnyCheckpoint(t *testing.T) {
+	tr := newTestTracer(t)
+	events := newEventsReader(t, tr)
+
+	var c *conn
+	testNetNS(t, func() {
+		l := listen(t)
+		t.Cleanup(func() { l.Close() })
+		c = dial(t, l)
+	})
+	c.exchange(t)
+	clientID, serverID := cookie(t, c.client), cookie(t, c.server)
+	c.Close()
+
+	closed, _ := readCloses(t, events, clientID, serverID)
+	owner := selfOwner(t)
+	assert.Equal(t, owner, closed[clientID].Owner, "the connecting task owns the client")
+	assert.Equal(t, owner, closed[serverID].Owner, "the close takes the accepting task")
+}
+
+func TestTracerKeepsAConnectInProgressOutOfCheckpoints(t *testing.T) {
+	tr := newTestTracer(t)
+	events := newEventsReader(t, tr)
+
+	// As in the aborted attempt above, the SYN is dropped, so the connect
+	// stays in SYN_SENT until the socket closes.
+	server := &net.TCPAddr{IP: net.ParseIP("10.99.0.3"), Port: 443}
+	var fd int
+	testNetNS(t, func() {
+		lo, err := netlink.LinkByName("lo")
+		require.NoError(t, err)
+		dst := &net.IPNet{IP: server.IP, Mask: net.CIDRMask(32, 32)}
+		require.NoError(t, netlink.RouteAdd(&netlink.Route{LinkIndex: lo.Attrs().Index, Dst: dst}))
+
+		fd, err = unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_NONBLOCK, 0)
+		require.NoError(t, err)
+		require.NoError(t, unix.Bind(fd, &unix.SockaddrInet4{Addr: [4]byte(net.ParseIP(clientIP).To4())}))
+		err = unix.Connect(fd, &unix.SockaddrInet4{Port: server.Port, Addr: [4]byte(server.IP.To4())})
+		require.ErrorIs(t, err, unix.EINPROGRESS)
+	})
+
+	sockets, err := tr.Checkpoint()
+	require.NoError(t, err)
+	for _, s := range sockets {
+		assert.False(t, s.RemoteAddr.IP().Equal(server.IP), "a connect in progress isn't a connection yet")
+	}
+
+	require.NoError(t, unix.Close(fd))
+	failed, _ := readFailure(t, events, server)
+	assert.Equal(t, connevents.FailureReasonOther, failed.FailureReason)
+	assert.Equal(t, selfOwner(t), failed.Owner, "the connecting task owns the attempt")
 }

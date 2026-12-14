@@ -45,6 +45,10 @@ type Record struct {
 	// is the reporting socket and its first send was a ClientHello.
 	ServerName string
 
+	// Owner is the reporting socket's owner, and OwnerNames names its cgroup.
+	Owner      Owner
+	OwnerNames OwnerNames
+
 	FromClient Bytes
 	FromServer Bytes
 
