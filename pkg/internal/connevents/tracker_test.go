@@ -281,3 +281,89 @@ func TestConnectionOpenAtStartupThatClosesBeforeTheFirstCheckpointFoldsWithZeroD
 	assert.Equal(t, Bytes{Delta: 0, Total: 7000}, r.FromServer)
 	assert.Equal(t, 10*time.Second, r.DurationSum, "it counts from the agent's start")
 }
+
+// failedAttempt is a client's connect attempt to 10.0.0.2 from port localPort
+// that never established.
+func failedAttempt(localPort, serverPort uint16, reason FailureReason) *Socket {
+	return &Socket{
+		Role:          RoleClient,
+		LocalAddr:     ip("10.0.0.1"),
+		RemoteAddr:    ip("10.0.0.2"),
+		LocalPort:     localPort,
+		RemotePort:    serverPort,
+		FailureReason: reason,
+	}
+}
+
+func TestFailedAttemptsFoldByGroupAndReason(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	assert.Nil(t, tr.Close(failedAttempt(40000, 443, FailureReasonRefused)))
+	assert.Nil(t, tr.Close(failedAttempt(40001, 443, FailureReasonRefused)))
+	assert.Nil(t, tr.Close(failedAttempt(40002, 443, FailureReasonTimedOut)))
+	assert.Nil(t, tr.Close(failedAttempt(40003, 80, FailureReasonRefused)))
+
+	records := tr.Tick(tickAt(1), nil)
+
+	require.Len(t, records, 3)
+	type group struct {
+		port   uint16
+		reason FailureReason
+	}
+	byGroup := map[group]*Record{}
+	for _, r := range records {
+		assert.Equal(t, EventFailed, r.Event)
+		assert.Equal(t, tickAt(1), r.Time)
+		assert.Equal(t, RoleClient, r.Role)
+		assert.Equal(t, "10.0.0.1", r.Attrs.SrcAddr.IP().String())
+		assert.Equal(t, "10.0.0.2", r.Attrs.DstAddr.IP().String())
+		assert.Zero(t, r.Attrs.SrcPort, "a failure has no client port")
+		byGroup[group{r.Attrs.DstPort, r.FailureReason}] = r
+	}
+	require.Contains(t, byGroup, group{443, FailureReasonRefused})
+	assert.Equal(t, uint64(2), byGroup[group{443, FailureReasonRefused}].Count)
+	require.Contains(t, byGroup, group{443, FailureReasonTimedOut})
+	assert.Equal(t, uint64(1), byGroup[group{443, FailureReasonTimedOut}].Count)
+	require.Contains(t, byGroup, group{80, FailureReasonRefused})
+	assert.Equal(t, uint64(1), byGroup[group{80, FailureReasonRefused}].Count)
+
+	assert.Empty(t, tr.Tick(tickAt(2), nil), "failures are sent once")
+}
+
+func TestFailedAttemptsAreNotSummaries(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	tr.Close(closedAt(clientSocket(1, 10, 20), start.Add(20*time.Second), CloseReasonNormal))
+	tr.Close(failedAttempt(40001, 443, FailureReasonRefused))
+
+	records := tr.Tick(tickAt(1), nil)
+
+	require.Len(t, records, 2)
+	events := []EventName{records[0].Event, records[1].Event}
+	assert.ElementsMatch(t, []EventName{EventSummary, EventFailed}, events)
+	for _, r := range records {
+		assert.Equal(t, uint64(1), r.Count)
+	}
+}
+
+func TestFailedAttemptsGroupTheTwoRolesApart(t *testing.T) {
+	tr := NewTracker(start, interval, heartbeat)
+	client := failedAttempt(40000, 443, FailureReasonReset)
+	server := &Socket{
+		Role:          RoleServer,
+		LocalAddr:     ip("10.0.0.2"),
+		RemoteAddr:    ip("10.0.0.1"),
+		LocalPort:     443,
+		RemotePort:    40000,
+		FailureReason: FailureReasonReset,
+	}
+	tr.Close(client)
+	tr.Close(server)
+
+	records := tr.Tick(tickAt(1), nil)
+
+	require.Len(t, records, 2)
+	assert.NotEqual(t, records[0].Role, records[1].Role)
+	for _, r := range records {
+		assert.Equal(t, "10.0.0.1", r.Attrs.SrcAddr.IP().String(), "both name the same client")
+		assert.Equal(t, uint16(443), r.Attrs.DstPort)
+	}
+}

@@ -341,7 +341,7 @@
         "checkpoint_interval": {
           "type": "string",
           "pattern": "^[0-9]+(ms|s|m)$",
-          "description": "Sets how often each open connection's bytes are read, and how often summaries are sent.",
+          "description": "Sets how often each open connection's bytes are read, and how often summaries and failures are sent.",
           "default": "1m",
           "examples": [
             "30s",
@@ -375,7 +375,7 @@
         }
       },
       "type": "object",
-      "description": "ConnectionEventsConfig enables TCP connection events: an opened record, a checkpoint record every interval while bytes move or every heartbeat while idle, and a closed record for each connection alive at a checkpoint, plus a summary per interval of the connections that opened and closed in between. The records are sent as logs through the OBI Collector receiver's logs pipeline, and decorated from the same network.cidrs and Kubernetes metadata as the network flows."
+      "description": "ConnectionEventsConfig enables TCP connection events: an opened record, a checkpoint record every interval while bytes move or every heartbeat while idle, and a closed record for each connection alive at a checkpoint, plus a summary per interval of the connections that opened and closed in between, and a failure record per interval of the connect attempts that never established. The records are sent as logs through the OBI Collector receiver's logs pipeline, and decorated from the same network.cidrs and Kubernetes metadata as the network flows."
     },
     "ContextPropagationMode": {
       "oneOf": [

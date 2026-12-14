@@ -20,7 +20,9 @@ const forgetAfterTicks = 2
 // record at the first checkpoint that sees it, a checkpoint record whenever its
 // bytes moved or it has been idle for a heartbeat, and a closed record. A
 // connection that opens and closes between two checkpoints is folded into a
-// summary of its group, sent at the next checkpoint.
+// summary of its group, sent at the next checkpoint. A connect attempt that
+// never established is folded the same way into a failure record of its group
+// and reason.
 //
 // Tracker is not safe for concurrent use.
 type Tracker struct {
@@ -29,7 +31,8 @@ type Tracker struct {
 	tick           uint64
 
 	conns     map[uint64]*tracked
-	summaries map[summaryKey]*Record
+	summaries map[groupKey]*Record
+	failures  map[failureKey]*Record
 }
 
 type tracked struct {
@@ -41,11 +44,31 @@ type tracked struct {
 	lastSeenTick uint64
 }
 
-type summaryKey struct {
+// groupKey is what summaries and failures fold connections by: their ends
+// without the client's ephemeral port, which is what folds repeats.
+type groupKey struct {
 	role       Role
 	client     pipe.IPAddr
 	server     pipe.IPAddr
 	serverPort uint16
+}
+
+type failureKey struct {
+	group  groupKey
+	reason FailureReason
+}
+
+func groupOf(s *Socket) groupKey {
+	client, server, _, serverPort := s.clientServer()
+	return groupKey{role: s.Role, client: client, server: server, serverPort: serverPort}
+}
+
+func (k groupKey) record(event EventName) *Record {
+	return &Record{
+		Event: event,
+		Role:  k.role,
+		Attrs: pipe.CommonAttrs{SrcAddr: k.client, DstAddr: k.server, DstPort: k.serverPort},
+	}
 }
 
 // NewTracker creates a Tracker for an agent that started at startedAt,
@@ -56,16 +79,18 @@ func NewTracker(startedAt time.Time, interval, heartbeat time.Duration) *Tracker
 		startedAt:      startedAt,
 		heartbeatTicks: max(1, int(heartbeat/interval)),
 		conns:          map[uint64]*tracked{},
-		summaries:      map[summaryKey]*Record{},
+		summaries:      map[groupKey]*Record{},
+		failures:       map[failureKey]*Record{},
 	}
 }
 
-// Tick takes the sockets alive at a checkpoint and returns the summaries
-// folded since the previous checkpoint, followed by the opened and checkpoint
-// records.
+// Tick takes the sockets alive at a checkpoint and returns the summaries and
+// failures folded since the previous checkpoint, followed by the opened and
+// checkpoint records.
 func (t *Tracker) Tick(now time.Time, sockets []Socket) []*Record {
 	t.tick++
-	records := t.flushSummaries(now)
+	records := flush(t.summaries, now)
+	records = append(records, flush(t.failures, now)...)
 
 	for i := range sockets {
 		if r := t.checkpoint(now, &sockets[i]); r != nil {
@@ -121,8 +146,14 @@ func (t *Tracker) opened(now time.Time, s *Socket) *Record {
 }
 
 // Close takes a socket that closed. It returns the connection's closed record,
-// or nil when the connection was folded into a summary.
+// or nil when the connection was folded into a summary or was a failed connect
+// attempt.
 func (t *Tracker) Close(s *Socket) *Record {
+	if s.FailureReason != 0 {
+		t.foldFailure(s)
+		return nil
+	}
+
 	c, ok := t.conns[s.ID]
 	if !ok {
 		t.fold(s)
@@ -158,16 +189,10 @@ func (t *Tracker) individual(event EventName, now time.Time, s *Socket, last *tr
 }
 
 func (t *Tracker) fold(s *Socket) {
-	client, server, _, serverPort := s.clientServer()
-	key := summaryKey{role: s.Role, client: client, server: server, serverPort: serverPort}
-
+	key := groupOf(s)
 	r, ok := t.summaries[key]
 	if !ok {
-		r = &Record{
-			Event: EventSummary,
-			Role:  s.Role,
-			Attrs: pipe.CommonAttrs{SrcAddr: client, DstAddr: server, DstPort: serverPort},
-		}
+		r = key.record(EventSummary)
 		t.summaries[key] = r
 	}
 
@@ -196,12 +221,24 @@ func (t *Tracker) fold(s *Socket) {
 	r.FromServer.Delta += s.bytesFromServer()
 }
 
-func (t *Tracker) flushSummaries(now time.Time) []*Record {
-	records := make([]*Record, 0, len(t.summaries))
-	for key, r := range t.summaries {
+func (t *Tracker) foldFailure(s *Socket) {
+	key := failureKey{group: groupOf(s), reason: s.FailureReason}
+	r, ok := t.failures[key]
+	if !ok {
+		r = key.group.record(EventFailed)
+		r.FailureReason = s.FailureReason
+		t.failures[key] = r
+	}
+	r.Count++
+}
+
+// flush returns the folded records, stamped with now, and empties folded.
+func flush[K comparable](folded map[K]*Record, now time.Time) []*Record {
+	records := make([]*Record, 0, len(folded))
+	for key, r := range folded {
 		r.Time = now
 		records = append(records, r)
-		delete(t.summaries, key)
+		delete(folded, key)
 	}
 	return records
 }

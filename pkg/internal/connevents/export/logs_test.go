@@ -153,3 +153,27 @@ func TestSummaryRecordHasNoClientPortNorID(t *testing.T) {
 		"bytes.from_server.total": int64(60),
 	}, lr.Attributes().AsRaw())
 }
+
+func TestFailedRecordHasACountAndReasonButNoBytes(t *testing.T) {
+	lr := onlyRecord(t, Logs([]*connevents.Record{{
+		Event:         connevents.EventFailed,
+		Time:          at,
+		Attrs:         ends("10.0.0.1", "10.0.0.2", 0, 5432),
+		Role:          connevents.RoleClient,
+		Count:         3,
+		FailureReason: connevents.FailureReasonRefused,
+	}}))
+
+	assert.Equal(t, "connection.failed", lr.EventName())
+	assert.Equal(t, map[string]any{
+		"event.name":                "connection.failed",
+		"connection.role":           "client",
+		"network.transport":         "tcp",
+		"network.type":              "ipv4",
+		"client.address":            "10.0.0.1",
+		"server.address":            "10.0.0.2",
+		"server.port":               int64(5432),
+		"connection.count":          int64(3),
+		"connection.failure.reason": "refused",
+	}, lr.Attributes().AsRaw())
+}

@@ -30,6 +30,16 @@ enum conn_close_reason : u8 {
     conn_close_reason_other = 4,
 };
 
+// Why a connect attempt never established: statsolly's classes of sk_err.
+enum conn_failure_reason : u8 {
+    conn_failure_reason_refused = 1,
+    conn_failure_reason_timed_out = 2,
+    conn_failure_reason_reset = 3,
+    conn_failure_reason_host_unreachable = 4,
+    conn_failure_reason_net_unreachable = 5,
+    conn_failure_reason_other = 6,
+};
+
 // The process holding the socket. Only the startup walk records it.
 typedef struct conn_owner {
     u64 cgroup_id;
@@ -49,7 +59,9 @@ typedef struct conn_state {
 } conn_state_t;
 
 // One connection, as the storage iterator writes it at each checkpoint and as
-// the close handler sends it when the socket closes.
+// the close handler sends it when the socket closes. A connect attempt that
+// never established is sent with only its ends, netns, role and
+// failure_reason.
 typedef struct conn_record {
     u64 id; // the socket cookie
     u64 opened_ns;
@@ -60,6 +72,7 @@ typedef struct conn_record {
     u32 netns;
     u8 role;
     u8 role_source;
-    u8 close_reason; // enum conn_close_reason, 0 at a checkpoint
-    u8 _pad[5];
+    u8 close_reason;   // enum conn_close_reason, 0 at a checkpoint
+    u8 failure_reason; // enum conn_failure_reason, 0 unless the connect attempt failed
+    u8 _pad[4];
 } conn_record_t;

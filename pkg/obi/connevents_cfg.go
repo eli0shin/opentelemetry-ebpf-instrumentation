@@ -12,14 +12,15 @@ import (
 // ConnectionEventsConfig enables TCP connection events: an opened record, a
 // checkpoint record every interval while bytes move or every heartbeat while
 // idle, and a closed record for each connection alive at a checkpoint, plus a
-// summary per interval of the connections that opened and closed in between.
-// The records are sent as logs through the OBI Collector receiver's logs
+// summary per interval of the connections that opened and closed in between,
+// and a failure record per interval of the connect attempts that never
+// established. The records are sent as logs through the OBI Collector receiver's logs
 // pipeline, and decorated from the same network.cidrs and Kubernetes metadata
 // as the network flows.
 type ConnectionEventsConfig struct {
 	Enable bool `yaml:"enable" env:"OTEL_EBPF_CONNECTION_EVENTS_ENABLE" validate:"boolean"`
 	// CheckpointInterval sets how often each open connection's bytes are read,
-	// and how often summaries are sent.
+	// and how often summaries and failures are sent.
 	CheckpointInterval time.Duration `yaml:"checkpoint_interval" env:"OTEL_EBPF_CONNECTION_EVENTS_CHECKPOINT_INTERVAL" validate:"gt=0"`
 	// IdleHeartbeat sets how often an idle connection is reported anyway, so it
 	// appears in every window that long.

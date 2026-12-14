@@ -17,6 +17,7 @@ const (
 	EventCheckpoint EventName = "connection.checkpoint"
 	EventClosed     EventName = "connection.closed"
 	EventSummary    EventName = "connection.summary"
+	EventFailed     EventName = "connection.failed"
 )
 
 // Bytes moved in one direction of a connection.
@@ -34,7 +35,8 @@ type Record struct {
 
 	// Attrs names the client as the source and the server as the destination,
 	// so the shared decorators fill k8s.src.*, k8s.dst.*, src.cidr and dst.cidr
-	// for the client and the server. A summary has no client port.
+	// for the client and the server. Summaries and failures have no client
+	// port.
 	Attrs pipe.CommonAttrs
 
 	Role Role
@@ -51,12 +53,18 @@ type Record struct {
 	Duration    time.Duration
 	CloseReason CloseReason
 
+	// Summaries of short connections, and of failed connect attempts: the
+	// connections or attempts folded into the record.
+	Count uint64
+
 	// Summaries of short connections.
-	Count       uint64
 	DurationMin time.Duration
 	DurationMax time.Duration
 	DurationSum time.Duration
 	ResetCount  uint64
+
+	// Failed connect attempts.
+	FailureReason FailureReason
 }
 
 // RecordAttrs gives the pipeline's decorators access to a record's ends.

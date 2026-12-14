@@ -75,16 +75,23 @@ func putAttributes(m pcommon.Map, r *connevents.Record) {
 		}
 	}
 
+	switch r.Event {
+	case connevents.EventFailed:
+		putFailure(m, r)
+	case connevents.EventSummary:
+		putBytes(m, r)
+		putSummary(m, r)
+	default:
+		putBytes(m, r)
+		putIndividual(m, r)
+	}
+}
+
+func putBytes(m pcommon.Map, r *connevents.Record) {
 	m.PutInt("bytes.from_client.delta", int64(r.FromClient.Delta))
 	m.PutInt("bytes.from_client.total", int64(r.FromClient.Total))
 	m.PutInt("bytes.from_server.delta", int64(r.FromServer.Delta))
 	m.PutInt("bytes.from_server.total", int64(r.FromServer.Total))
-
-	if r.Event == connevents.EventSummary {
-		putSummary(m, r)
-		return
-	}
-	putIndividual(m, r)
 }
 
 func putIndividual(m pcommon.Map, r *connevents.Record) {
@@ -109,6 +116,11 @@ func putSummary(m pcommon.Map, r *connevents.Record) {
 	m.PutDouble("connection.duration.max", r.DurationMax.Seconds())
 	m.PutDouble("connection.duration.sum", r.DurationSum.Seconds())
 	m.PutInt("connection.reset.count", int64(r.ResetCount))
+}
+
+func putFailure(m pcommon.Map, r *connevents.Record) {
+	m.PutInt("connection.count", int64(r.Count))
+	m.PutStr("connection.failure.reason", r.FailureReason.String())
 }
 
 func networkType(a *pipe.IPAddr) string {
