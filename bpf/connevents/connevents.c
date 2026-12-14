@@ -235,10 +235,12 @@ static __always_inline u8 failure_reason(const struct sock *sk) {
     }
 }
 
+// The process's name is its leader's: a thread's own comm can be renamed, such
+// as tokio's tokio-rt-worker.
 static __always_inline void set_owner(conn_owner_t *owner, struct task_struct *task) {
     owner->pid = BPF_CORE_READ(task, tgid);
     owner->cgroup_id = BPF_CORE_READ(task, cgroups, dfl_cgrp, kn, id);
-    BPF_CORE_READ_STR_INTO(&owner->comm, task, comm);
+    BPF_CORE_READ_STR_INTO(&owner->comm, task, group_leader, comm);
 }
 
 // Moves the owner the accept probe recorded for sk, if any, into its storage.

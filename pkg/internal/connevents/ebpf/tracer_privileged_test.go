@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -638,4 +639,33 @@ func TestTracerKeepsAConnectInProgressOutOfCheckpoints(t *testing.T) {
 	failed, _ := readFailure(t, events, server)
 	assert.Equal(t, connevents.FailureReasonOther, failed.FailureReason)
 	assert.Equal(t, selfOwner(t), failed.Owner, "the connecting task owns the attempt")
+}
+
+func TestTracerNamesTheOwnerAfterItsProcessNotItsThread(t *testing.T) {
+	tr := newTestTracer(t)
+	events := newEventsReader(t, tr)
+
+	// testNetNS runs on a locked thread, so connect() and accept() run on the
+	// renamed thread.
+	var c *conn
+	testNetNS(t, func() {
+		name := make([]byte, 16)
+		require.NoError(t, unix.Prctl(unix.PR_GET_NAME, uintptr(unsafe.Pointer(&name[0])), 0, 0, 0))
+		renamed := []byte("worker-thread\x00")
+		require.NoError(t, unix.Prctl(unix.PR_SET_NAME, uintptr(unsafe.Pointer(&renamed[0])), 0, 0, 0))
+		defer func() {
+			require.NoError(t, unix.Prctl(unix.PR_SET_NAME, uintptr(unsafe.Pointer(&name[0])), 0, 0, 0))
+		}()
+
+		l := listen(t)
+		t.Cleanup(func() { l.Close() })
+		c = dial(t, l)
+	})
+	clientID, serverID := cookie(t, c.client), cookie(t, c.server)
+	c.Close()
+
+	closed, _ := readCloses(t, events, clientID, serverID)
+	owner := selfOwner(t)
+	assert.Equal(t, owner, closed[clientID].Owner, "the connecting thread's process names the client's owner")
+	assert.Equal(t, owner, closed[serverID].Owner, "the accepting thread's process names the server's owner")
 }
