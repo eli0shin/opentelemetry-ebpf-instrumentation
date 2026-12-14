@@ -436,8 +436,9 @@ test-rerun-flaky:
 test-privileged: $(ENVTEST) testoutput
 	@echo "### Testing only privileged-tagged tests"
 	go test -short -race -tags=privileged_tests \
-	$$(grep -rl '//go:build.*privileged_tests' . --include='*.go' | xargs -I{} dirname {} | sort -u | tr '\n' ' ') \
+	$$(grep -rl '//go:build.*privileged_tests' . --include='*.go' | xargs -I{} dirname {} | grep -vx './collector' | sort -u | tr '\n' ' ') \
 	-coverpkg=./... -coverprofile $(TEST_OUTPUT)/cover.all.txt
+	cd collector && go test -short -race -tags=privileged_tests ./...
 
 .PHONY: run-bpf-verifier-vm
 run-bpf-verifier-vm:

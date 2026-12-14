@@ -156,16 +156,25 @@ func assertEnds(t *testing.T, c *conn, client, server connevents.Socket) {
 	assert.NotEqual(t, client.ID, server.ID)
 }
 
-func readCloses(t *testing.T, closes *ringbuf.Reader, n int) map[uint64]connevents.Socket {
+// readCloses reads close records until it has seen those of ids. The tracer
+// sees every socket on the kernel, so it skips other connections' records.
+func readCloses(t *testing.T, closes *ringbuf.Reader, ids ...uint64) map[uint64]connevents.Socket {
 	t.Helper()
+	wanted := map[uint64]bool{}
+	for _, id := range ids {
+		wanted[id] = true
+	}
+
 	closed := map[uint64]connevents.Socket{}
 	closes.SetDeadline(time.Now().Add(5 * time.Second))
-	for len(closed) < n {
+	for len(closed) < len(wanted) {
 		rec, err := closes.Read()
 		require.NoError(t, err)
 		s, err := ParseRecord(rec.RawSample)
 		require.NoError(t, err)
-		closed[s.ID] = s
+		if wanted[s.ID] {
+			closed[s.ID] = s
+		}
 	}
 	return closed
 }
@@ -212,7 +221,7 @@ func TestTracerFollowsConnectionsFromHandshakeToClose(t *testing.T) {
 
 	c.Close()
 
-	closed := readCloses(t, closes, 2)
+	closed := readCloses(t, closes, client.ID, server.ID)
 	closedClient, closedServer := closed[client.ID], closed[server.ID]
 	assertEnds(t, c, closedClient, closedServer)
 	assert.Equal(t, uint64(clientSends), closedClient.BytesAcked)
@@ -250,7 +259,7 @@ func TestTracerReportsAResetConnection(t *testing.T) {
 	require.Error(t, err)
 	require.NoError(t, c.server.Close())
 
-	closed := readCloses(t, closes, 2)
+	closed := readCloses(t, closes, client.ID, server.ID)
 	assert.Equal(t, connevents.CloseReasonReset, closed[server.ID].CloseReason)
 	assert.Equal(t, connevents.CloseReasonNormal, closed[client.ID].CloseReason, "the side that sent the reset saw no error")
 
@@ -278,8 +287,9 @@ func TestTracerSkipsLoopbackConnections(t *testing.T) {
 	sockets, err := tr.Checkpoint()
 	require.NoError(t, err)
 	for _, s := range sockets {
-		assert.NotEqual(t, localPort(client), s.LocalPort)
-		assert.NotEqual(t, localPort(server), s.LocalPort)
+		if s.LocalAddr.IP().IsLoopback() {
+			assert.NotContains(t, []uint16{localPort(client), localPort(server)}, s.LocalPort)
+		}
 	}
 }
 
@@ -306,7 +316,7 @@ func TestTracerCountsOnlyTheFinsThatMoved(t *testing.T) {
 	_, err = c.server.Read(make([]byte, 1))
 	require.ErrorIs(t, err, io.EOF)
 
-	closedClient, ok := readCloses(t, closes, 1)[client.ID]
+	closedClient, ok := readCloses(t, closes, client.ID)[client.ID]
 	require.True(t, ok, "the client's socket closed")
 	assert.Equal(t, uint64(clientSends), closedClient.BytesAcked, "the client's FIN isn't payload")
 	assert.Equal(t, uint64(serverSends), closedClient.BytesReceived, "no FIN came back")
