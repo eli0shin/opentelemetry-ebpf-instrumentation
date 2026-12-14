@@ -781,11 +781,21 @@ func listenerPort(l *net.TCPListener) uint16 {
 	return uint16(l.Addr().(*net.TCPAddr).Port)
 }
 
-// listenersOn returns the listeners the startup walk found on port.
-func listenersOn(tr *Tracer, port uint16) []connevents.Listener {
+// currentNetNS returns the inode of the calling thread's network namespace.
+// Run it on a locked thread, such as inside testNetNS.
+func currentNetNS(t *testing.T) uint32 {
+	t.Helper()
+	var st unix.Stat_t
+	require.NoError(t, unix.Stat("/proc/thread-self/ns/net", &st))
+	return uint32(st.Ino)
+}
+
+// listenersOn returns the listeners the startup walk found on port in netns.
+// Ports are per network namespace, and the walk sees them all.
+func listenersOn(tr *Tracer, netns uint32, port uint16) []connevents.Listener {
 	var found []connevents.Listener
 	for _, l := range tr.Listeners() {
-		if l.Port == port {
+		if l.NetNS == netns && l.Port == port {
 			found = append(found, l)
 		}
 	}
@@ -818,23 +828,33 @@ func TestTracerFindsListenersOpenAtStartup(t *testing.T) {
 	for _, mptcp := range []bool{false, true} {
 		t.Run(fmt.Sprintf("mptcp=%t", mptcp), func(t *testing.T) {
 			var l *net.TCPListener
+			var netns uint32
 			testNetNS(t, func() {
 				l = listenWith(t, serverIP+":0", mptcp)
+				netns = currentNetNS(t)
 			})
 
 			tr := newTestTracer(t)
 
-			found := listenersOn(tr, listenerPort(l))
+			found := listenersOn(tr, netns, listenerPort(l))
 			require.Len(t, found, 1, "an MPTCP listener is reported once, as its MPTCP socket")
 			got := found[0]
 			assert.Equal(t, listenerCookie(t, l), got.ID)
 			assert.Equal(t, connevents.ListenerListening, got.State)
 			assert.True(t, got.Time.IsZero())
 			assert.Equal(t, serverIP, got.Addr.IP().String())
-			assert.NotZero(t, got.NetNS)
 			assert.Equal(t, selfOwner(t), got.Owner, "the walk records the task holding the socket")
 		})
 	}
+}
+
+// agentNetNS returns the inode of the test process's own network namespace,
+// which testNetNS never changes for the process.
+func agentNetNS(t *testing.T) uint32 {
+	t.Helper()
+	var st unix.Stat_t
+	require.NoError(t, unix.Stat("/proc/self/ns/net", &st))
+	return uint32(st.Ino)
 }
 
 // The walk's iter/tcp pass also sees the TCP listeners in the agent's own
@@ -844,7 +864,7 @@ func TestTracerFindsListenersInItsOwnNetworkNamespace(t *testing.T) {
 
 	tr := newTestTracer(t)
 
-	found := listenersOn(tr, listenerPort(l))
+	found := listenersOn(tr, agentNetNS(t), listenerPort(l))
 	require.Len(t, found, 2, "the task_file and tcp passes each find it")
 	for _, got := range found {
 		assert.Equal(t, listenerCookie(t, l), got.ID)
@@ -861,7 +881,7 @@ func TestTracerSkipsTheSubflowOfAnMPTCPListener(t *testing.T) {
 
 	tr := newTestTracer(t)
 
-	found := listenersOn(tr, listenerPort(l))
+	found := listenersOn(tr, agentNetNS(t), listenerPort(l))
 	require.Len(t, found, 1)
 	assert.Equal(t, listenerCookie(t, l), found[0].ID)
 	assert.Equal(t, selfOwner(t), found[0].Owner)
@@ -874,8 +894,10 @@ func TestTracerReportsListenersStartingAndStopping(t *testing.T) {
 			events := newEventsReader(t, tr)
 
 			var l *net.TCPListener
+			var netns uint32
 			testNetNS(t, func() {
 				l = listenWith(t, ":0", mptcp)
+				netns = currentNetNS(t)
 			})
 			id, port := listenerCookie(t, l), listenerPort(l)
 			require.NoError(t, l.Close())
@@ -884,7 +906,7 @@ func TestTracerReportsListenersStartingAndStopping(t *testing.T) {
 			var stopped connevents.Listener
 			for _, ev := range readListenerUntilStopped(t, events, id) {
 				switch {
-				case ev.State == connevents.ListenerListening && ev.Port == port:
+				case ev.State == connevents.ListenerListening && ev.NetNS == netns && ev.Port == port:
 					started = append(started, ev)
 				case ev.State == connevents.ListenerStopped && ev.ID == id:
 					stopped = ev
@@ -894,7 +916,6 @@ func TestTracerReportsListenersStartingAndStopping(t *testing.T) {
 			require.Len(t, started, 1, "an MPTCP listener's subflow isn't reported")
 			assert.Equal(t, id, started[0].ID)
 			assert.Equal(t, "0.0.0.0", started[0].Addr.IP().String(), "a wildcard bind")
-			assert.NotZero(t, started[0].NetNS)
 			assert.Equal(t, selfOwner(t), started[0].Owner, "the task calling listen() owns it")
 			assert.WithinDuration(t, time.Now(), started[0].Time, 10*time.Second)
 
