@@ -20,7 +20,7 @@ import (
 // receiver's logs pipeline, and decorated from the same network.cidrs and
 // Kubernetes metadata as the network flows. The connections' RTTs and
 // retransmits are also sent as the obi.connection.rtt and
-// obi.connection.retransmits metrics, labelled by their ends, through the
+// obi.connection.retransmits metrics, labeled by their ends, through the
 // receiver's metrics pipeline when one uses the same receiver. On kernels that
 // name drop reasons, every IPv4 and IPv6 packet the kernel drops is counted in
 // the obi.network.drops metric, by reason, transport and its source and
