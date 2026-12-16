@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/otel/attribute"
 
 	"go.opentelemetry.io/obi/pkg/export"
@@ -287,4 +288,41 @@ func TestGetFilteredNetworkResourceAttrs(t *testing.T) {
 
 	_, hostIDExists := attrMap["host.id"]
 	assert.False(t, hostIDExists, "Host ID should be filtered out")
+}
+
+func TestNetworkFlowsOfAnExpiredSeriesAreCountedWhenItReturns(t *testing.T) {
+	defer otelcfg.RestoreEnvAfterExecution()()
+	clock := fakeTimeNow(t)
+	exported := &connectionMetrics{metrics: map[string]pmetric.Metric{}}
+	mcfg := &otelcfg.MetricsConfig{
+		Interval:      20 * time.Millisecond,
+		TTL:           time.Minute,
+		MetricsExport: exported.export,
+	}
+	input := msg.NewQueue[[]*ebpf.Record](msg.ChannelBufferLen(10))
+	me, err := newMetricsExporter(t.Context(), &global.ContextInfo{
+		OTELMetricsExporter: &otelcfg.MetricsExporterInstancer{Cfg: mcfg},
+	}, &NetMetricsConfig{
+		SelectorCfg: &attributes.SelectorConfig{SelectionCfg: attributes.Selection{}},
+		Metrics:     mcfg,
+		CommonCfg:   &mpConfig,
+	}, input)
+	require.NoError(t, err)
+
+	done := make(chan struct{})
+	go func() {
+		me.Do(t.Context())
+		close(done)
+	}()
+	t.Cleanup(func() {
+		input.Close()
+		<-done
+	})
+
+	assertCountedAcrossExpiry(t, clock, time.Minute, exported, func(n int64) {
+		input.Send([]*ebpf.Record{{
+			CommonAttrs: pipe.CommonAttrs{SrcName: "web", DstName: "db", SrcZone: "a", DstZone: "b"},
+			Metrics:     ebpf.NetFlowMetrics{Bytes: uint64(n), Packets: uint32(n)},
+		}})
+	}, attributes.NetworkFlow.OTEL, attributes.NetworkFlowPackets.OTEL, attributes.NetworkInterZone.OTEL)
 }

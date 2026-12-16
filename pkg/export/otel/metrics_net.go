@@ -41,6 +41,9 @@ func (mc *NetMetricsConfig) Enabled() bool {
 		mc.CommonCfg.Features.AnyNetwork()
 }
 
+// netScopeName is the instrumentation scope of the network flow metrics.
+const netScopeName = "network_ebpf_events"
+
 func nmlog() *slog.Logger {
 	return slog.With("component", "otel.NetworkMetricsExporter")
 }
@@ -67,10 +70,11 @@ func createFilteredNetworkResource(hostID string, attrSelector attributes.Select
 	return resource.NewWithAttributes(attr.OBISchemaURL, attrs...)
 }
 
-func newMeterProvider(res *resource.Resource, exporter *sdkmetric.Exporter, interval time.Duration) *metric.MeterProvider {
+func newMeterProvider(res *resource.Resource, exporter *sdkmetric.Exporter, interval time.Duration, views ...metric.View) *metric.MeterProvider {
 	return metric.NewMeterProvider(
 		metric.WithResource(res),
 		metric.WithReader(metric.NewPeriodicReader(*exporter, metric.WithInterval(interval))),
+		metric.WithView(views...),
 	)
 }
 
@@ -119,14 +123,18 @@ func newMetricsExporter(
 	exporter = instrumentMetricsExporter(ctxInfo.Metrics, exporter)
 
 	resource := createFilteredNetworkResource(ctxInfo.NodeMeta.HostID, cfg.SelectorCfg.SelectionCfg)
-	provider := newMeterProvider(resource, &exporter, cfg.Metrics.Interval)
+	provider := newMeterProvider(resource, &exporter, cfg.Metrics.Interval,
+		startAtZeroView(attributes.NetworkFlow.OTEL, netScopeName),
+		startAtZeroView(attributes.NetworkFlowPackets.OTEL, netScopeName),
+		startAtZeroView(attributes.NetworkInterZone.OTEL, netScopeName),
+	)
 
 	attrProv, err := attributes.NewAttrSelector(ctxInfo.MetricAttributeGroups, cfg.SelectorCfg)
 	if err != nil {
 		return nil, fmt.Errorf("network OTEL exporter attributes enable: %w", err)
 	}
 
-	ebpfEvents := provider.Meter("network_ebpf_events")
+	ebpfEvents := provider.Meter(netScopeName)
 
 	nme := &netMetricsExporter{
 		expireTTL: cfg.Metrics.TTL,

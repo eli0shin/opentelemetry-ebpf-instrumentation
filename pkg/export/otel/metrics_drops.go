@@ -79,6 +79,7 @@ func newNetworkDropsExporter(
 	provider := metric.NewMeterProvider(
 		metric.WithResource(createFilteredNetworkResource(ctxInfo.NodeMeta.HostID, nil)),
 		metric.WithReader(metric.NewPeriodicReader(exporter, metric.WithInterval(cfg.GetInterval()))),
+		metric.WithView(startAtZeroView(attributes.NetworkDrops.OTEL, connectionScopeName)),
 	)
 	meter := provider.Meter(connectionScopeName)
 

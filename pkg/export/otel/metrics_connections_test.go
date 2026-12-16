@@ -22,10 +22,12 @@ import (
 	"go.opentelemetry.io/obi/pkg/pipe/msg"
 )
 
-// connectionMetrics keeps the latest export of each connection metric.
+// connectionMetrics keeps the latest export of each connection metric, and
+// the values of every sum point exported, in order.
 type connectionMetrics struct {
 	mu      sync.Mutex
 	metrics map[string]pmetric.Metric
+	sums    map[string][]int64
 }
 
 func (c *connectionMetrics) export(_ context.Context, md pmetric.Metrics) error {
@@ -40,10 +42,31 @@ func (c *connectionMetrics) export(_ context.Context, md pmetric.Metrics) error 
 				m := pmetric.NewMetric()
 				ms.At(k).CopyTo(m)
 				c.metrics[m.Name()] = m
+				c.recordSum(m)
 			}
 		}
 	}
 	return nil
+}
+
+func (c *connectionMetrics) recordSum(m pmetric.Metric) {
+	if m.Type() != pmetric.MetricTypeSum {
+		return
+	}
+	if c.sums == nil {
+		c.sums = map[string][]int64{}
+	}
+	points := m.Sum().DataPoints()
+	for i := 0; i < points.Len(); i++ {
+		c.sums[m.Name()] = append(c.sums[m.Name()], points.At(i).IntValue())
+	}
+}
+
+// sumValues are the values of every point exported for the sum, in order.
+func (c *connectionMetrics) sumValues(name string) []int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]int64(nil), c.sums[name]...)
 }
 
 func (c *connectionMetrics) get(name string) (pmetric.Metric, bool) {
@@ -152,4 +175,17 @@ func TestConnectionMetricsComeFromTheRecords(t *testing.T) {
 	retransmits, _ := exported.get("obi.connection.retransmits")
 	assert.True(t, retransmits.Sum().IsMonotonic())
 	assert.Equal(t, wantLabels, retransmits.Sum().DataPoints().At(0).Attributes().AsRaw())
+}
+
+func TestConnectionRetransmitsOfAnExpiredSeriesAreCountedWhenItReturns(t *testing.T) {
+	clock := fakeTimeNow(t)
+	input, exported := startConnectionMetrics(t)
+
+	assertCountedAcrossExpiry(t, clock, time.Minute, exported, func(n int64) {
+		input.Send([]*connevents.Record{{
+			Event: connevents.EventCheckpoint,
+			Attrs: edge(),
+			TCP:   connevents.TCPHealth{Retransmits: connevents.Counter{Delta: uint64(n), Total: uint64(n)}},
+		}})
+	}, "obi.connection.retransmits")
 }
