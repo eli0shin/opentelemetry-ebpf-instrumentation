@@ -1040,6 +1040,17 @@ func newHistogramView(metricName, scopeName string, buckets []float64, isExponen
 		})
 }
 
+// startAtZeroView starts each attribute set of an expiring counter with a zero
+// point. A set measured again after it expired comes back as a new series
+// already holding its first count, which increase() and rate() would
+// otherwise never count.
+func startAtZeroView(name, scopeName string) metric.View {
+	return metric.NewView(
+		metric.Instrument{Name: name, Scope: instrumentation.Scope{Name: scopeName}},
+		metric.Stream{StartAtZero: true},
+	)
+}
+
 func (mr *MetricsReporter) tracesResourceAttributes(service *svc.Attrs) attribute.Set {
 	if service == nil {
 		return *attribute.EmptySet()

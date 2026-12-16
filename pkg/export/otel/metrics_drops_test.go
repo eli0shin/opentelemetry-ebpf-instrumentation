@@ -91,3 +91,12 @@ func TestNetworkDropsAreCountedByReasonTransportAndEnds(t *testing.T) {
 	}
 	assert.Equal(t, map[string]int64{"no_socket/udp": 7, "tcp_old_sequence/tcp": 2}, got)
 }
+
+func TestNetworkDropsOfAnExpiredSeriesAreCountedWhenItReturns(t *testing.T) {
+	clock := fakeTimeNow(t)
+	input, exported := startNetworkDrops(t)
+
+	assertCountedAcrossExpiry(t, clock, time.Minute, exported, func(n int64) {
+		input.Send([]*connevents.Drop{{Reason: "full_ring", Transport: "udp", Packets: uint64(n)}})
+	}, "obi.network.drops")
+}

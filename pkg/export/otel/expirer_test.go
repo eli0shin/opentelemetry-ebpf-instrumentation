@@ -535,3 +535,61 @@ func TestExpirer_ForRecordKeepsOmittedAttributesApart(t *testing.T) {
 	assert.True(t, namespace.HasValue("db.namespace"))
 	assert.False(t, namespace.HasValue("db.collection.name"))
 }
+
+// fakeTimeNow sets the expirers' clock for the test. Set it before creating an
+// exporter: each expirer keeps the clock it was created with.
+func fakeTimeNow(t *testing.T) *syncedClock {
+	t.Helper()
+	clock := &syncedClock{now: time.Now()}
+	original := timeNow
+	timeNow = clock.Now
+	t.Cleanup(func() { timeNow = original })
+	return clock
+}
+
+// countLikeIncrease counts a cumulative series' points as PromQL's increase()
+// does: each rise between consecutive points, and after a fall, the new value.
+// The first point is never counted.
+func countLikeIncrease(values []int64) int64 {
+	var total int64
+	for i := 1; i < len(values); i++ {
+		if values[i] >= values[i-1] {
+			total += values[i] - values[i-1]
+		} else {
+			total += values[i]
+		}
+	}
+	return total
+}
+
+// assertCountedAcrossExpiry counts 3 for a series, lets it expire, counts 4
+// under the same labels, and checks that each named counter's exported points,
+// counted like increase(), add up to both counts.
+func assertCountedAcrossExpiry(
+	t *testing.T, clock *syncedClock, ttl time.Duration, exported *connectionMetrics,
+	count func(n int64), names ...string,
+) {
+	t.Helper()
+	exportedLast := func(want int64) func() bool {
+		return func() bool {
+			for _, name := range names {
+				values := exported.sumValues(name)
+				if len(values) == 0 || values[len(values)-1] != want {
+					return false
+				}
+			}
+			return true
+		}
+	}
+
+	count(3)
+	require.Eventually(t, exportedLast(3), timeout, 10*time.Millisecond)
+
+	clock.Advance(2 * ttl)
+	count(4)
+	require.Eventually(t, exportedLast(4), timeout, 10*time.Millisecond)
+
+	for _, name := range names {
+		assert.Equal(t, int64(7), countLikeIncrease(exported.sumValues(name)), name)
+	}
+}

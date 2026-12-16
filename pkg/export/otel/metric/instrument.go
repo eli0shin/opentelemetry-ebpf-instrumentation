@@ -144,6 +144,11 @@ type Stream struct {
 	// Use NewAllowKeysFilter from "go.opentelemetry.io/otel/attribute" to
 	// provide an allow-list of attribute keys here.
 	AttributeFilter attribute.Filter
+	// StartAtZero makes a cumulative sum of a counter export a zero point for
+	// each attribute set, at the time it was first measured, before the set's
+	// first value. A reader taking increase() or rate() then counts a set's
+	// first measurements, also when the set is removed and measured again.
+	StartAtZero bool
 }
 
 // instID are the identifying properties of a instrument.

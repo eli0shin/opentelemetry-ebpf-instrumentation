@@ -95,6 +95,7 @@ func NewView(criteria Instrument, mask Stream) View {
 				Unit:            nonZero(mask.Unit, i.Unit),
 				Aggregation:     agg,
 				AttributeFilter: mask.AttributeFilter,
+				StartAtZero:     mask.StartAtZero,
 			}, true
 		}
 		return Stream{}, false

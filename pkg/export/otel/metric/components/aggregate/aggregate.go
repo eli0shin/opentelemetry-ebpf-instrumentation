@@ -52,6 +52,10 @@ type Builder[N int64 | float64] struct {
 	// If AggregationLimit is less than or equal to zero there will not be an
 	// aggregation limit imposed (i.e. unlimited attribute sets).
 	AggregationLimit int
+	// StartAtZero makes a cumulative sum export a zero point, at the time an
+	// attribute set was first measured, before the set's first value. It
+	// applies to Sum only.
+	StartAtZero bool
 }
 
 func (b Builder[N]) resFunc() func() exemplar.FilteredReservoir[N] {
@@ -115,7 +119,7 @@ func (b Builder[N]) PrecomputedSum(monotonic bool) (Measure[N], Remove, ComputeA
 
 // Sum returns a sum aggregate function input and output.
 func (b Builder[N]) Sum(monotonic bool) (Measure[N], Remove, ComputeAggregation) {
-	s := newSum[N](monotonic, b.AggregationLimit, b.resFunc())
+	s := newSum[N](monotonic, b.StartAtZero, b.AggregationLimit, b.resFunc())
 	switch b.Temporality {
 	case sdkmetricdata.DeltaTemporality:
 		return b.filter(s.measure), s.remove, s.delta

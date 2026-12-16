@@ -90,6 +90,7 @@ func newConnectionMetricsExporter(
 		metric.WithReader(metric.NewPeriodicReader(exporter, metric.WithInterval(cfg.GetInterval()))),
 		metric.WithView(newHistogramView(attributes.ConnectionRTT.OTEL, connectionScopeName,
 			cfg.Buckets.StatTCPRttHistogram, isExponential, cfg.ExponentialHistogram)),
+		metric.WithView(startAtZeroView(attributes.ConnectionRetransmits.OTEL, connectionScopeName)),
 	)
 	meter := provider.Meter(connectionScopeName)
 

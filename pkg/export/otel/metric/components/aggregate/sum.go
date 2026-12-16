@@ -18,6 +18,11 @@ type sumValue[N int64 | float64] struct {
 	n     N
 	res   exemplar.FilteredReservoir[N]
 	attrs attribute.Set
+
+	// start is when the attribute set was first measured, and once exported,
+	// the start time it was exported with.
+	start    time.Time
+	exported bool
 }
 
 // valueMap is the storage for sums.
@@ -44,6 +49,7 @@ func (s *valueMap[N]) measure(ctx context.Context, value N, fltrAttr attribute.S
 	v, ok := s.values[attr.Equivalent()]
 	if !ok {
 		v.res = s.newRes()
+		v.start = now()
 	}
 
 	v.attrs = attr
@@ -65,11 +71,12 @@ func (s *valueMap[N]) remove(_ context.Context, fltrAttr attribute.Set) {
 // newSum returns an aggregator that summarizes a set of measurements as their
 // arithmetic sum. Each sum is scoped by attributes and the aggregation cycle
 // the measurements were made in.
-func newSum[N int64 | float64](monotonic bool, limit int, r func() exemplar.FilteredReservoir[N]) *sum[N] {
+func newSum[N int64 | float64](monotonic, startAtZero bool, limit int, r func() exemplar.FilteredReservoir[N]) *sum[N] {
 	return &sum[N]{
-		valueMap:  newValueMap[N](limit, r),
-		monotonic: monotonic,
-		start:     now(),
+		valueMap:    newValueMap[N](limit, r),
+		monotonic:   monotonic,
+		startAtZero: startAtZero,
+		start:       now(),
 	}
 }
 
@@ -77,8 +84,35 @@ func newSum[N int64 | float64](monotonic bool, limit int, r func() exemplar.Filt
 type sum[N int64 | float64] struct {
 	*valueMap[N]
 
-	monotonic bool
-	start     time.Time
+	monotonic   bool
+	startAtZero bool
+	start       time.Time
+}
+
+// zeroPointLead is how long before the export a zero point is at the latest.
+// Backends store times in microseconds or coarser; a zero point at the export's
+// own time would share its value point's timestamp.
+const zeroPointLead = time.Millisecond
+
+// firstExportStart is the start time of an attribute set's first export: when
+// it was first measured, but at least zeroPointLead before the export.
+func firstExportStart(measured, export time.Time) time.Time {
+	latest := export.Add(-zeroPointLead)
+	if measured.Before(latest) {
+		return measured
+	}
+	return latest
+}
+
+// unexported counts the attribute sets that haven't been exported yet.
+func (s *valueMap[N]) unexported() int {
+	n := 0
+	for _, val := range s.values {
+		if !val.exported {
+			n++
+		}
+	}
+	return n
 }
 
 func (s *sum[N]) delta(dest *sdkmetricdata.Aggregation) int {
@@ -128,12 +162,35 @@ func (s *sum[N]) cumulative(dest *sdkmetricdata.Aggregation) int {
 	defer s.Unlock()
 
 	n := len(s.values)
+	if s.startAtZero {
+		n += s.unexported()
+	}
 	dPts := reset(sData.DataPoints, n, n)
 
 	var i int
-	for _, value := range s.values {
+	for key, value := range s.values {
+		start := s.start
+		if s.startAtZero {
+			// Each attribute set starts with its own zero point, so a reader
+			// taking increase() or rate() counts its first measurements, including
+			// a set that is removed and measured again.
+			if !value.exported {
+				value.start = firstExportStart(value.start, t)
+				value.exported = true
+				s.values[key] = value
+
+				dPts[i].Attributes = value.attrs
+				dPts[i].StartTime = value.start
+				dPts[i].Time = value.start
+				dPts[i].Value = 0
+				dPts[i].Exemplars = dPts[i].Exemplars[:0]
+				i++
+			}
+			start = value.start
+		}
+
 		dPts[i].Attributes = value.attrs
-		dPts[i].StartTime = s.start
+		dPts[i].StartTime = start
 		dPts[i].Time = t
 		dPts[i].Value = value.n
 		collectExemplars(&dPts[i].Exemplars, value.res.Collect)
