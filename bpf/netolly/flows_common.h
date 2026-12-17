@@ -5,6 +5,7 @@
 
 #include <bpfcore/vmlinux.h>
 #include <bpfcore/bpf_helpers.h>
+#include <bpfcore/bpf_endian.h>
 
 #include <common/pin_internal.h>
 #include <common/protocol_defs.h>
@@ -161,6 +162,42 @@ struct {
 // window only adds time for an unrelated flow to the socket to be taken for
 // one.
 enum : u64 { k_udp_reply_window_ns = 1000000000ULL };
+
+// A UDP socket that sent to a broadcast address, and the port it sent to
+typedef struct udp_broadcast_key_t {
+    struct in6_addr sender_ip;
+    u16 sender_port;
+    u16 port;
+} udp_broadcast_key;
+
+// When a UDP socket last sent to a broadcast address, and the IPv4 addresses
+// that broadcast reached: those whose bits under mask equal subnet's. Both are
+// in network byte order.
+typedef struct udp_broadcast_t {
+    u64 sent_ns;
+    u32 subnet;
+    u32 mask;
+} udp_broadcast;
+
+// Sized for the broadcasts the links of a busy node carry within
+// k_udp_reply_window_ns
+enum { k_max_udp_broadcasts = 1 << 10 };
+
+// Key: a UDP socket that sent to a broadcast address, and the port it sent to.
+// Value: its last such send.
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, udp_broadcast_key);
+    __type(value, udp_broadcast);
+    __uint(max_entries, k_max_udp_broadcasts);
+    __uint(pinning, OBI_PIN_INTERNAL);
+} udp_broadcasts SEC(".maps");
+
+enum : u32 { k_limited_broadcast = 0xffffffff };
+
+// A subnet with a broadcast address has at least two host bits: /31 and /32
+// have none (RFC 3021)
+enum : u32 { k_min_broadcast_host_mask = 0x3 };
 
 enum { k_max_local_addrs = 1 << 13 };
 
@@ -328,6 +365,83 @@ static __always_inline bool udp_replies_to_dst_open(const flow_id *id) {
     return bpf_ktime_get_ns() - open->sent_ns <= k_udp_reply_window_ns;
 }
 
+// The IPv4 address in an IPv4-mapped IPv6 address, in network byte order
+static __always_inline u32 ipv4_of(const struct in6_addr *addr) {
+    return addr->in6_u.u6_addr32[3];
+}
+
+// The mask, in host byte order, of the addresses a broadcast to addr reaches,
+// or false if addr is no subnet's broadcast address. A limited broadcast
+// stays on the sender's link, whose subnet the agent can't see, so it reaches
+// every address. A directed broadcast sets every host bit of its subnet, but
+// the agent can't see the subnet's prefix length, so it reaches the largest
+// subnet whose broadcast address addr can be: 10.1.2.255 reaches 10.1.2.0/24.
+static __always_inline bool broadcast_reach_mask(const u32 addr, u32 *mask) {
+    if (addr == k_limited_broadcast) {
+        *mask = 0;
+        return true;
+    }
+
+    // the run of set bits at the bottom of addr
+    const u32 host_mask = (addr ^ (addr + 1)) >> 1;
+    if (host_mask < k_min_broadcast_host_mask) {
+        return false;
+    }
+
+    *mask = ~host_mask;
+    return true;
+}
+
+// Records that the source of id sent to the broadcast address that is its
+// destination, which the caller saw in the frame's Ethernet broadcast
+// destination. A same-port flow is left out, as record_udp_open does.
+static __always_inline void record_udp_broadcast(const flow_id *id) {
+    if (id->transport_protocol != IPPROTO_UDP || id->eth_protocol != ETH_P_IP ||
+        id->src_port == id->dst_port) {
+        return;
+    }
+
+    const u32 broadcast_addr = ipv4_of(&id->dst_ip);
+    u32 mask;
+    if (!broadcast_reach_mask(bpf_ntohl(broadcast_addr), &mask)) {
+        return;
+    }
+
+    udp_broadcast_key key = {.sender_port = id->src_port, .port = id->dst_port};
+    __builtin_memcpy(&key.sender_ip, &id->src_ip, sizeof(key.sender_ip));
+
+    const u32 mask_be = bpf_htonl(mask);
+    const udp_broadcast broadcast = {
+        .sent_ns = bpf_ktime_get_ns(),
+        .subnet = broadcast_addr & mask_be,
+        .mask = mask_be,
+    };
+    bpf_map_update_elem(&udp_broadcasts, &key, &broadcast, BPF_ANY);
+}
+
+// Whether the destination of id sent a broadcast that reached the source to
+// the source's port within k_udp_reply_window_ns. Only the hosts a broadcast
+// reaches learn its sender's port from it, so a new flow from one of them, from
+// the port the broadcast went to, answers it: a discovery client broadcasts
+// and each device answers unicast, as Kasa plugs do. A local server's port
+// takes the server rule first, and same-port flows keep the first packet's.
+static __always_inline bool udp_replies_to_dst_broadcast(const flow_id *id) {
+    if (id->eth_protocol != ETH_P_IP || id->src_port == id->dst_port) {
+        return false;
+    }
+
+    udp_broadcast_key key = {.sender_port = id->dst_port, .port = id->src_port};
+    __builtin_memcpy(&key.sender_ip, &id->dst_ip, sizeof(key.sender_ip));
+
+    const udp_broadcast *broadcast =
+        (const udp_broadcast *)bpf_map_lookup_elem(&udp_broadcasts, &key);
+    if (broadcast == NULL || (ipv4_of(&id->src_ip) & broadcast->mask) != broadcast->subnet) {
+        return false;
+    }
+
+    return bpf_ktime_get_ns() - broadcast->sent_ns <= k_udp_reply_window_ns;
+}
+
 // The index of the end that initiated a TCP connection, from a packet of its
 // opening handshake, or INITIATOR_UNKNOWN for any other packet.
 static __always_inline u8 handshake_initiator(const u16 flags, const u8 low_is_src) {
@@ -364,7 +478,8 @@ static inline u8 get_connection_initiator(flow_id *id, u16 flags, const u8 serve
         // earlier one on the same ends whose close wasn't seen, such as one
         // that closed while the agent was restarting
         bpf_map_update_elem(&conn_initiators, &initiator_key, &initiator_index, BPF_ANY);
-    } else if (tracks_udp_initiator(id) && udp_replies_to_dst_open(id)) {
+    } else if (tracks_udp_initiator(id) &&
+               (udp_replies_to_dst_open(id) || udp_replies_to_dst_broadcast(id))) {
         // The reply replaces an entry its first packet made under an agent
         // that didn't know this rule, such as a restored one
         initiator_index = low_is_src ? INITIATOR_HIGH : INITIATOR_LOW;
