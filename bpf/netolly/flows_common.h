@@ -125,6 +125,43 @@ struct {
     __uint(pinning, OBI_PIN_INTERNAL);
 } udp_servers SEC(".maps");
 
+// A UDP flow's initiating end and the address it sent its first packet to
+typedef struct udp_open_key_t {
+    struct in6_addr initiator_ip;
+    struct in6_addr remote_ip;
+    u16 initiator_port;
+    u8 _pad[2];
+} udp_open_key;
+
+// When a UDP flow's first packet was sent, and to which port
+typedef struct udp_open_t {
+    u64 sent_ns;
+    u16 remote_port;
+    u8 _pad[6];
+} udp_open;
+
+// Sized for the UDP flows a busy node opens within k_udp_reply_window_ns
+enum { k_max_udp_opens = 1 << 13 };
+
+// Key: the initiating end of a UDP flow its first packet directed, and the
+// address it sent to.
+// Value: that first packet.
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, udp_open_key);
+    __type(value, udp_open);
+    __uint(max_entries, k_max_udp_opens);
+    __uint(pinning, OBI_PIN_INTERNAL);
+} udp_opens SEC(".maps");
+
+// How long after a socket sends a UDP flow's first packet to an address a new
+// flow from that address to the socket counts as a reply. The reply comes one
+// round trip after the send: wyze cameras answer from their session port 3 to
+// 144 ms after the bridge's first packet to their discovery port. A longer
+// window only adds time for an unrelated flow to the socket to be taken for
+// one.
+enum : u64 { k_udp_reply_window_ns = 1000000000ULL };
+
 enum { k_max_local_addrs = 1 << 13 };
 
 // Key: an address of a network namespace on this host, written by user space.
@@ -250,6 +287,47 @@ static __always_inline u8 udp_first_packet_initiator(const u8 low_is_src) {
     return low_is_src ? INITIATOR_LOW : INITIATOR_HIGH;
 }
 
+// Records that the source of id initiated its flow with this packet. A
+// same-port flow is left out: its ends may be peers on a port they serve,
+// which a later flow from the remote end may have known in advance.
+static __always_inline void record_udp_open(const flow_id *id) {
+    if (id->src_port == id->dst_port) {
+        return;
+    }
+
+    udp_open_key key = {.initiator_port = id->src_port};
+    __builtin_memcpy(&key.initiator_ip, &id->src_ip, sizeof(key.initiator_ip));
+    __builtin_memcpy(&key.remote_ip, &id->dst_ip, sizeof(key.remote_ip));
+
+    const udp_open open = {.sent_ns = bpf_ktime_get_ns(), .remote_port = id->dst_port};
+    bpf_map_update_elem(&udp_opens, &key, &open, BPF_ANY);
+}
+
+// Whether the destination of id initiated a UDP flow to another port of the
+// source's address within k_udp_reply_window_ns. Only the remotes a socket on
+// a port the kernel picked sends to know its port, so a new flow to it from
+// one of them replies to that send: a client contacts a discovery port and is
+// answered from another, as TFTP and P2P cameras do. A local server's port
+// takes the server rule first, and same-port flows keep the first packet's. A
+// flow the destination opened to the source's own port is this one, which its
+// conn_initiators entry directs.
+static __always_inline bool udp_replies_to_dst_open(const flow_id *id) {
+    if (id->src_port == id->dst_port) {
+        return false;
+    }
+
+    udp_open_key key = {.initiator_port = id->dst_port};
+    __builtin_memcpy(&key.initiator_ip, &id->dst_ip, sizeof(key.initiator_ip));
+    __builtin_memcpy(&key.remote_ip, &id->src_ip, sizeof(key.remote_ip));
+
+    const udp_open *open = (const udp_open *)bpf_map_lookup_elem(&udp_opens, &key);
+    if (open == NULL || open->remote_port == id->src_port) {
+        return false;
+    }
+
+    return bpf_ktime_get_ns() - open->sent_ns <= k_udp_reply_window_ns;
+}
+
 // The index of the end that initiated a TCP connection, from a packet of its
 // opening handshake, or INITIATOR_UNKNOWN for any other packet.
 static __always_inline u8 handshake_initiator(const u16 flags, const u8 low_is_src) {
@@ -286,6 +364,11 @@ static inline u8 get_connection_initiator(flow_id *id, u16 flags, const u8 serve
         // earlier one on the same ends whose close wasn't seen, such as one
         // that closed while the agent was restarting
         bpf_map_update_elem(&conn_initiators, &initiator_key, &initiator_index, BPF_ANY);
+    } else if (tracks_udp_initiator(id) && udp_replies_to_dst_open(id)) {
+        // The reply replaces an entry its first packet made under an agent
+        // that didn't know this rule, such as a restored one
+        initiator_index = low_is_src ? INITIATOR_HIGH : INITIATOR_LOW;
+        bpf_map_update_elem(&conn_initiators, &initiator_key, &initiator_index, BPF_ANY);
     } else {
         const u8 *initiator = (const u8 *)bpf_map_lookup_elem(&conn_initiators, &initiator_key);
         if (initiator != NULL) {
@@ -295,6 +378,9 @@ static inline u8 get_connection_initiator(flow_id *id, u16 flags, const u8 serve
             // An unknown UDP initiator is stored too, so that a flow already
             // running at startup isn't later taken for a new one
             bpf_map_update_elem(&conn_initiators, &initiator_key, &initiator_index, BPF_NOEXIST);
+            if (initiator_index != INITIATOR_UNKNOWN) {
+                record_udp_open(id);
+            }
         }
     }
 

@@ -48,8 +48,8 @@ import (
 
 // udpFirstPacketDelay is how long after the agent starts a UDP flow must
 // first be seen for its first packet to name the initiator. Flows seen
-// earlier were already running.
-const udpFirstPacketDelay = 2 * time.Minute
+// earlier were already running. Tests shorten it.
+var udpFirstPacketDelay = 2 * time.Minute
 
 // constant defined in flows_common.h as "volatile const"
 const constUDPFirstPacketAfterNs = "udp_first_packet_after_ns"
