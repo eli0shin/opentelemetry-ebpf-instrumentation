@@ -186,13 +186,8 @@ func restoreRecords(rd io.Reader, count uint32, m *ebpf.Map) (int, error) {
 	return restored, nil
 }
 
-// save replaces the file with the entries of m.
-func (s *initiatorStore) save(m *ebpf.Map) error {
-	records, err := readRecords(m)
-	if err != nil {
-		return fmt.Errorf("reading connection initiators: %w", err)
-	}
-
+// save replaces the file with records, which readRecords read.
+func (s *initiatorStore) save(records []initiatorRecord) error {
 	if err := s.write(records); err != nil {
 		return fmt.Errorf("writing the connection initiators file %s: %w", s.path, err)
 	}
@@ -209,7 +204,11 @@ func readRecords(m *ebpf.Map) ([]initiatorRecord, error) {
 		records = append(records, recordOf(&key, initiator))
 	}
 
-	return records, entries.Err()
+	if err := entries.Err(); err != nil {
+		return nil, fmt.Errorf("reading connection initiators: %w", err)
+	}
+
+	return records, nil
 }
 
 // write replaces the file in one rename, so that an agent stopped while

@@ -75,8 +75,10 @@ type SockFlowFetcher struct {
 	// Kubernetes informer, so it is separate from objectsMu
 	seederMu sync.Mutex
 	seeder   *initiatorSeeder
-	// initiators is nil when no state directory is set
+	// initiators is nil when no state directory is set. saveMu orders its
+	// saves, so that a periodic one can't replace the one Close makes.
 	initiators *initiatorStore
+	saveMu     sync.Mutex
 	objectsMu  sync.Mutex
 	objects    *sockFilterObjects
 	// packetSock is the AF_PACKET socket the filter is attached to, or -1
@@ -254,19 +256,50 @@ func (m *SockFlowFetcher) SaveInitiators(ctx context.Context) {
 	}
 }
 
-// saveInitiators returns false once the fetcher closes.
+// saveInitiators returns false once the fetcher closes. It holds objectsMu
+// only to read the map, so that writing the file doesn't hold up flow eviction.
 func (m *SockFlowFetcher) saveInitiators() bool {
-	m.objectsMu.Lock()
-	defer m.objectsMu.Unlock()
-	if m.objects == nil {
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
+
+	records, open, err := m.readInitiators()
+	if !open {
 		return false
 	}
-
-	if err := m.initiators.save(m.objects.ConnInitiators); err != nil {
+	if err == nil {
+		err = m.initiators.save(records)
+	}
+	if err != nil {
 		m.log.Warn("can't save connection initiators", "error", err)
 	}
 
 	return true
+}
+
+// readInitiators returns open false once the fetcher closes.
+func (m *SockFlowFetcher) readInitiators() (records []initiatorRecord, open bool, err error) {
+	m.objectsMu.Lock()
+	defer m.objectsMu.Unlock()
+	if m.objects == nil {
+		return nil, false, nil
+	}
+
+	records, err = readRecords(m.objects.ConnInitiators)
+	return records, true, err
+}
+
+// saveFinalInitiators saves the initiators of a closing fetcher's map, after
+// any periodic save.
+func (m *SockFlowFetcher) saveFinalInitiators(connInitiators *ebpf.Map) error {
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
+
+	records, err := readRecords(connInitiators)
+	if err != nil {
+		return err
+	}
+
+	return m.initiators.save(records)
 }
 
 func printVerifierErrorInfo(err error) {
@@ -330,7 +363,7 @@ func (m *SockFlowFetcher) Close() error {
 	}
 	// with the filter detached, the initiators are saved as they finally are
 	if obj != nil && m.initiators != nil {
-		if err := m.initiators.save(obj.ConnInitiators); err != nil {
+		if err := m.saveFinalInitiators(obj.ConnInitiators); err != nil {
 			errs = append(errs, err)
 		}
 	}
