@@ -1,0 +1,206 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build linux && privileged_tests
+
+package ebpf // import "go.opentelemetry.io/obi/pkg/internal/netolly/ebpf"
+
+import (
+	"net"
+	"net/netip"
+	"os"
+	"testing"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/rlimit"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"go.opentelemetry.io/obi/pkg/config"
+	"go.opentelemetry.io/obi/pkg/netolly/flowdef"
+)
+
+// initiatorLow is INITIATOR_LOW in flows_common.h
+const initiatorLow uint8 = 1
+
+// A TCP connection and a UDP flow opened under one agent stay directed under
+// the next, which sees neither's start. Neither is seeded from the sockets,
+// so only the saved initiators can direct them.
+func TestRestartKeepsConnectionInitiators(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stop func(t *testing.T, fetcher *SockFlowFetcher)
+	}{
+		{name: "closed agent", stop: func(t *testing.T, fetcher *SockFlowFetcher) {
+			require.NoError(t, fetcher.Close())
+		}},
+		// an agent killed before it could close keeps its last periodic save
+		{name: "killed agent", stop: func(t *testing.T, fetcher *SockFlowFetcher) {
+			require.True(t, fetcher.saveInitiators())
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testRestartKeepsInitiators(t, tc.stop)
+		})
+	}
+}
+
+func testRestartKeepsInitiators(t *testing.T, stop func(t *testing.T, fetcher *SockFlowFetcher)) {
+	stateDir := t.TempDir()
+	peerNS := newPeerNetNS(t)
+
+	tcpClient := netip.AddrPortFrom(testHostAddr, 40010)
+	tcpServer := netip.AddrPortFrom(testPeerAddr, 63345)
+	udpClient := netip.AddrPortFrom(testPeerAddr, 40011)
+	udpServer := netip.AddrPortFrom(testHostAddr, 40012)
+
+	previous := newStatefulSockFlowFetcher(t, stateDir)
+
+	var ln net.Listener
+	inNetNS(t, peerNS, func() {
+		var err error
+		ln, err = net.Listen("tcp4", tcpServer.String())
+		require.NoError(t, err)
+	})
+	t.Cleanup(func() { ln.Close() })
+
+	dialer := net.Dialer{LocalAddr: net.TCPAddrFromAddrPort(tcpClient)}
+	tcpClientConn, err := dialer.Dial("tcp4", tcpServer.String())
+	require.NoError(t, err)
+	require.NoError(t, tcpClientConn.(*net.TCPConn).SetLinger(0))
+	t.Cleanup(func() { tcpClientConn.Close() })
+
+	tcpServerConn, err := ln.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { tcpServerConn.Close() })
+
+	exchangeTCP(t, tcpClientConn, tcpServerConn)
+	flows := waitForFlows(t, previous, [][2]netip.AddrPort{{tcpClient, tcpServer}, {tcpServer, tcpClient}})
+	require.Equal(t, uint8(InitiatorSrc), flows[0].Initiator, "the previous agent saw the handshake")
+
+	udpServerConn := listenUDP(t, udpServer.String())
+	t.Cleanup(func() { udpServerConn.Close() })
+
+	var udpClientConn *net.UDPConn
+	inNetNS(t, peerNS, func() {
+		var err error
+		udpClientConn, err = net.DialUDP("udp4", net.UDPAddrFromAddrPort(udpClient), net.UDPAddrFromAddrPort(udpServer))
+		require.NoError(t, err)
+	})
+	t.Cleanup(func() { udpClientConn.Close() })
+
+	// The previous agent takes a UDP flow's initiator from its first packet
+	// only once it has run for a while, so the test records it as that would
+	exchangeUDP(t, udpClientConn, udpServerConn)
+	waitForFlow(t, previous, udpClient, udpServer)
+	recordInitiator(t, previous.objects.ConnInitiators, udpClient, udpServer)
+
+	stop(t, previous)
+
+	next := newStatefulSockFlowFetcher(t, stateDir)
+
+	exchangeTCP(t, tcpClientConn, tcpServerConn)
+	exchangeUDP(t, udpClientConn, udpServerConn)
+	flows = waitForFlows(t, next, [][2]netip.AddrPort{
+		{tcpClient, tcpServer},
+		{tcpServer, tcpClient},
+		{udpClient, udpServer},
+		{udpServer, udpClient},
+	})
+	assert.Equal(t, uint8(InitiatorSrc), flows[0].Initiator, "TCP request flow")
+	assert.Equal(t, uint8(InitiatorDst), flows[1].Initiator, "TCP response flow")
+	assert.Equal(t, uint8(InitiatorSrc), flows[2].Initiator, "UDP request flow")
+	assert.Equal(t, uint8(InitiatorDst), flows[3].Initiator, "UDP response flow")
+}
+
+// The saved entry of a connection that closed while no agent ran can't
+// direct a new connection between the same ends: its handshake does.
+func TestHandshakeReplacesAStaleInitiator(t *testing.T) {
+	peerNS := newPeerNetNS(t)
+
+	client := netip.AddrPortFrom(testHostAddr, 40013)
+	server := netip.AddrPortFrom(testPeerAddr, 63346)
+
+	fetcher := newTestSockFlowFetcher(t)
+
+	// a UDP flow between the same ends makes the entry, as entries have no
+	// protocol, which then names the server's end as if it had opened an
+	// earlier connection
+	udpConn, err := net.DialUDP("udp4", net.UDPAddrFromAddrPort(client), net.UDPAddrFromAddrPort(server))
+	require.NoError(t, err)
+	sendUDP(t, udpConn)
+	require.NoError(t, udpConn.Close())
+	waitForFlow(t, fetcher, client, server)
+	recordInitiator(t, fetcher.objects.ConnInitiators, server, client)
+
+	var ln net.Listener
+	inNetNS(t, peerNS, func() {
+		var err error
+		ln, err = net.Listen("tcp4", server.String())
+		require.NoError(t, err)
+	})
+	t.Cleanup(func() { ln.Close() })
+
+	dialer := net.Dialer{LocalAddr: net.TCPAddrFromAddrPort(client)}
+	clientConn, err := dialer.Dial("tcp4", server.String())
+	require.NoError(t, err)
+	require.NoError(t, clientConn.(*net.TCPConn).SetLinger(0))
+	t.Cleanup(func() { clientConn.Close() })
+
+	serverConn, err := ln.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { serverConn.Close() })
+
+	exchangeTCP(t, clientConn, serverConn)
+	flows := waitForFlows(t, fetcher, [][2]netip.AddrPort{{client, server}, {server, client}})
+	assert.Equal(t, uint8(InitiatorSrc), flows[0].Initiator, "request flow")
+	assert.Equal(t, uint8(InitiatorDst), flows[1].Initiator, "response flow")
+}
+
+func newStatefulSockFlowFetcher(t *testing.T, stateDir string) *SockFlowFetcher {
+	t.Helper()
+	require.Equal(t, 0, os.Geteuid(), "privileged eBPF test must run as root")
+	require.NoError(t, rlimit.RemoveMemlock())
+
+	fetcher, err := NewSockFlowFetcher(0, testCacheMax, flowdef.PortGuessDisable, stateDir, &config.EBPFTracer{})
+	require.NoError(t, err)
+	t.Cleanup(func() { fetcher.Close() })
+	require.NotNil(t, fetcher.initiators)
+
+	return fetcher
+}
+
+// recordInitiator sets the entry the filter keeps for initiator's flow with
+// other to name initiator.
+func recordInitiator(t *testing.T, m *ebpf.Map, initiator, other netip.AddrPort) {
+	t.Helper()
+
+	var key NetSkConnInitiatorKeyT
+	var value uint8
+	entries := m.Iterate()
+	for entries.Next(&key, &value) {
+		if isInitiatorKey(&key, initiator, other) {
+			require.NoError(t, m.Put(key, initiatorIndex(&key, initiator)))
+			return
+		}
+	}
+	require.NoError(t, entries.Err())
+	require.FailNow(t, "no entry for the flow", "%v and %v", initiator, other)
+}
+
+func isInitiatorKey(key *NetSkConnInitiatorKeyT, a, b netip.AddrPort) bool {
+	return isKeyEnds(key, a, b) || isKeyEnds(key, b, a)
+}
+
+func isKeyEnds(key *NetSkConnInitiatorKeyT, low, high netip.AddrPort) bool {
+	return key.LowIp.In6U.U6Addr8 == low.Addr().As16() && key.LowIpPort == low.Port() &&
+		key.HighIp.In6U.U6Addr8 == high.Addr().As16() && key.HighIpPort == high.Port()
+}
+
+func initiatorIndex(key *NetSkConnInitiatorKeyT, initiator netip.AddrPort) uint8 {
+	if key.LowIp.In6U.U6Addr8 == initiator.Addr().As16() && key.LowIpPort == initiator.Port() {
+		return initiatorLow
+	}
+
+	return initiatorHigh
+}

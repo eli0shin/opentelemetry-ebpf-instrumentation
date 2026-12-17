@@ -126,6 +126,12 @@ type initiatorSeeder interface {
 	SeedInitiators(ctx context.Context)
 }
 
+// initiatorSaver is implemented by the fetchers that save connection
+// initiators for the next agent.
+type initiatorSaver interface {
+	SaveInitiators(ctx context.Context)
+}
+
 // FlowsAgent instantiates a new agent, given a configuration.
 func FlowsAgent(ctxInfo *global.ContextInfo, cfg *obi.Config) (*Flows, error) {
 	alog := alog()
@@ -158,7 +164,8 @@ func newFetcher(cfg *obi.Config, alog *slog.Logger, ifaceManager *tcmanager.Inte
 	case obi.EbpfSourceSock:
 		alog.Info("using socket filter for collecting network events")
 
-		return ebpf.NewSockFlowFetcher(cfg.NetworkFlows.Sampling, cfg.NetworkFlows.CacheMaxFlows, cfg.NetworkFlows.GuessPorts, &cfg.EBPF)
+		return ebpf.NewSockFlowFetcher(cfg.NetworkFlows.Sampling, cfg.NetworkFlows.CacheMaxFlows, cfg.NetworkFlows.GuessPorts,
+			cfg.NetworkFlows.StateDir, &cfg.EBPF)
 	case obi.EbpfSourceTC:
 		alog.Info("using kernel Traffic Control for collecting network events")
 		ingress, egress := flowDirections(&cfg.NetworkFlows)
@@ -261,6 +268,10 @@ func (f *Flows) Run(ctx context.Context) error {
 
 	if seeder, ok := f.ebpf.(initiatorSeeder); ok {
 		go seeder.SeedInitiators(runCtx)
+	}
+
+	if saver, ok := f.ebpf.(initiatorSaver); ok {
+		go saver.SaveInitiators(runCtx)
 	}
 
 	graph, err := f.buildPipeline(ctx)

@@ -131,6 +131,11 @@ type NetworkConfig struct {
 	// Accepted values are "ordinal" (assume highest port is client) and "disable"
 	// (default, do not guess and emit empty client/server port attributes for unknown-initiator flows).
 	GuessPorts flowdef.PortGuessPolicy `yaml:"guess_ports" env:"OTEL_EBPF_NETWORK_GUESS_PORTS" validate:"oneof=ordinal disable" jsonschema:"type=string,enum=ordinal,enum=disable"`
+	// StateDir is a directory where the agent keeps the initiator of each connection it has
+	// recorded, so that after a restart or an upgrade it still knows the direction of the
+	// connections that were open before it started. Only the socket_filter source uses it.
+	// Default: empty, keeping nothing.
+	StateDir string `yaml:"state_dir" env:"OTEL_EBPF_NETWORK_STATE_DIR"`
 	// ListenInterfaces specifies the mechanism used by the agent to listen for added or removed
 	// network interfaces. Accepted values are "watch" (default) or "poll".
 	// If the value is "watch", interfaces are traced immediately after they are created. This is

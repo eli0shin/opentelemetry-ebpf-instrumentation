@@ -250,6 +250,22 @@ static __always_inline u8 udp_first_packet_initiator(const u8 low_is_src) {
     return low_is_src ? INITIATOR_LOW : INITIATOR_HIGH;
 }
 
+// The index of the end that initiated a TCP connection, from a packet of its
+// opening handshake, or INITIATOR_UNKNOWN for any other packet.
+static __always_inline u8 handshake_initiator(const u16 flags, const u8 low_is_src) {
+    // SYN and ACK is sent from the server to the client
+    // The initiator is the destination address
+    if ((flags & (SYN_FLAG | ACK_FLAG)) == (SYN_FLAG | ACK_FLAG)) {
+        return low_is_src ? INITIATOR_HIGH : INITIATOR_LOW;
+    }
+    // SYN is sent from the client to the server.
+    // The initiator is the source address
+    if (flags & SYN_FLAG) {
+        return low_is_src ? INITIATOR_LOW : INITIATOR_HIGH;
+    }
+    return INITIATOR_UNKNOWN;
+}
+
 // returns INITIATOR_SRC or INITIATOR_DST, but might return INITIATOR_UNKNOWN
 // if the connection initiator couldn't be found. The user-space OBI pipeline
 // will handle this last case heuristically. server_ends comes from
@@ -260,43 +276,26 @@ static inline u8 get_connection_initiator(flow_id *id, u16 flags, const u8 serve
         return udp_server_initiator(id, server_ends);
     }
 
-    const bool track_udp = tracks_udp_initiator(id);
-
     conn_initiator_key initiator_key;
     // from the initiator_key with sorted ip/ports, know the index of the
     // endpoint that that initiated the connection, which might be the low or the high address
     const u8 low_is_src = fill_conn_initiator_key(id, &initiator_key);
-    u8 *initiator = (u8 *)bpf_map_lookup_elem(&conn_initiators, &initiator_key);
-    u8 initiator_index = INITIATOR_UNKNOWN;
-    if (initiator == NULL) {
-        // SYN and ACK is sent from the server to the client
-        // The initiator is the destination address
-        if ((flags & (SYN_FLAG | ACK_FLAG)) == (SYN_FLAG | ACK_FLAG)) {
-            if (low_is_src) {
-                initiator_index = INITIATOR_HIGH;
-            } else {
-                initiator_index = INITIATOR_LOW;
-            }
-        }
-        // SYN is sent from the client to the server.
-        // The initiator is the source address
-        else if (flags & SYN_FLAG) {
-            if (low_is_src) {
-                initiator_index = INITIATOR_LOW;
-            } else {
-                initiator_index = INITIATOR_HIGH;
-            }
-        } else if (track_udp) {
+    u8 initiator_index = handshake_initiator(flags, low_is_src);
+    if (initiator_index != INITIATOR_UNKNOWN) {
+        // A handshake opens a new connection, so it replaces the entry of an
+        // earlier one on the same ends whose close wasn't seen, such as one
+        // that closed while the agent was restarting
+        bpf_map_update_elem(&conn_initiators, &initiator_key, &initiator_index, BPF_ANY);
+    } else {
+        const u8 *initiator = (const u8 *)bpf_map_lookup_elem(&conn_initiators, &initiator_key);
+        if (initiator != NULL) {
+            initiator_index = *initiator;
+        } else if (tracks_udp_initiator(id)) {
             initiator_index = udp_first_packet_initiator(low_is_src);
-        }
-
-        // An unknown UDP initiator is stored too, so that a flow already
-        // running at startup isn't later taken for a new one
-        if (initiator_index != INITIATOR_UNKNOWN || track_udp) {
+            // An unknown UDP initiator is stored too, so that a flow already
+            // running at startup isn't later taken for a new one
             bpf_map_update_elem(&conn_initiators, &initiator_key, &initiator_index, BPF_NOEXIST);
         }
-    } else {
-        initiator_index = *initiator;
     }
 
     // when flow receives FIN or RST, clean flow_directions

@@ -503,6 +503,7 @@ GlobalMetricsConfig is a placeholder for the progressive support of global and p
 | `network.protocols` | `string`[] | `OTEL_EBPF_NETWORK_PROTOCOLS` |  |  |  | Causes OBI to drop flows whose transport protocol is not in this list. |
 | `network.sampling` | `integer` | `OTEL_EBPF_NETWORK_SAMPLING` | `0` |  |  | Holds the rate at which packets should be sampled and sent to the target collector. E.g. if set to 100, one out of 100 packets, on average, will be sent to the target collector. |
 | `network.source` | `string` | `OTEL_EBPF_NETWORK_SOURCE` | `socket_filter` | `socket_filter`, `tc` |  | Specify the source type for network events, e.g tc or socket_filter. The tc implementation cannot be used when there are other tc eBPF probes, e.g. Cilium CNI. |
+| `network.state_dir` | `string` | `OTEL_EBPF_NETWORK_STATE_DIR` |  |  |  | Is a directory where the agent keeps the initiator of each connection it has recorded, so that after a restart or an upgrade it still knows the direction of the connections that were open before it started. Only the socket_filter source uses it. Default: empty, keeping nothing. |
 
 ### `network.geo_ip`
 

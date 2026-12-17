@@ -322,7 +322,7 @@ func newTestSockFlowFetcher(t *testing.T) *SockFlowFetcher {
 	require.Equal(t, 0, os.Geteuid(), "privileged eBPF test must run as root")
 	require.NoError(t, rlimit.RemoveMemlock())
 
-	fetcher, err := NewSockFlowFetcher(0, testCacheMax, flowdef.PortGuessDisable, &config.EBPFTracer{})
+	fetcher, err := NewSockFlowFetcher(0, testCacheMax, flowdef.PortGuessDisable, "", &config.EBPFTracer{})
 	require.NoError(t, err)
 	t.Cleanup(func() { fetcher.Close() })
 	require.NotNil(t, fetcher.seeder, "the socket iterators must load")
