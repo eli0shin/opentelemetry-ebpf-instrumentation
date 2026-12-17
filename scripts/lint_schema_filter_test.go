@@ -120,6 +120,19 @@ func TestLintSchemaFilterKeepsUnrelatedDiagnostics(t *testing.T) {
 				]
 			}}
 		}]`,
+		"unstable file format other than definition/2": `[{
+			"diagnostic": {"severity": "Error"},
+			"error": {"FailToResolveDefinition": {"UnstableFileFormat": {
+				"file_format": "definition/3",
+				"provenances": "/obi-registry/groups/resource.yaml"
+			}}}
+		}]`,
+		"definition resolution failure other than unstable file format": `[{
+			"diagnostic": {"severity": "Error"},
+			"error": {"FailToResolveDefinition": {"InvalidRegistry": {
+				"path": "/obi-registry/groups/resource.yaml"
+			}}}
+		}]`,
 		"different error type": `[{
 			"diagnostic": {"severity": "Error"},
 			"error": {"DuplicateGroupId": {"group_id": "metric.dns.lookup.duration"}}
