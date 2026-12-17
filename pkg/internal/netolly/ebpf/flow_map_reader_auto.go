@@ -20,6 +20,20 @@ type flowMapReader interface {
 	lookupAndDeleteMap() (map[NetFlowId]*NetFlowMetrics, error)
 }
 
+// isSlotFromBefore tells whether a flow's per-CPU slot started before the last
+// read did. That read counted the slot already, or the slot holds the stale
+// values of a reused map entry, which kernels before 5.10 don't zero.
+// A packet that arrives while a read runs starts a new slot in an entry the
+// read already deleted, and that slot may be the only one holding the flow's
+// initiator. So the cut-off is the read's start, not the newest packet it saw.
+// On kernels before 5.10, that lets through the stale values of a slot that
+// started during the last read and was counted by it. Its timestamps can't
+// tell it from a new slot, and those kernels already add new packets onto
+// stale slots.
+func isSlotFromBefore(mt *NetFlowMetrics, lastReadNS uint64) bool {
+	return mt.StartMonoTimeNs <= lastReadNS || mt.EndMonoTimeNs <= lastReadNS
+}
+
 func chooseMapReader(forcedType config.EBPFMapReader, flowMap *ebpf.Map, cacheMaxSize int, startTime uint64) flowMapReader {
 	batchLen := defaultReadBatchLen
 	possibleCPUs := ebpf.MustPossibleCPU()

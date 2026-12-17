@@ -10,6 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+
+	"go.opentelemetry.io/obi/pkg/ebpf/timing"
 )
 
 const (
@@ -25,17 +27,19 @@ func TestLookupAndDelete(t *testing.T) {
 	}
 	t.Run("legacy", func(t *testing.T) {
 		fmd := legacyReader()
+		readStart := uint64(timing.MonoTimeNow())
 		flows, err := fmd.lookupAndDeleteMap()
 		require.NoError(t, err)
 		assert.Equal(t, expectedAggregation, flows)
-		assert.EqualValues(t, 125, fmd.lastReadNS)
+		assertReadStart(t, readStart, fmd.lastReadNS)
 	})
 	t.Run("batch", func(t *testing.T) {
 		fmd := batchReader()
+		readStart := uint64(timing.MonoTimeNow())
 		flows, err := fmd.lookupAndDeleteMap()
 		require.NoError(t, err)
 		assert.Equal(t, expectedAggregation, flows)
-		assert.EqualValues(t, 125, fmd.lastReadNS)
+		assertReadStart(t, readStart, fmd.lastReadNS)
 	})
 	t.Run("auto", func(t *testing.T) {
 		fmd := flowMapReaderChooser[*fakeMapIterator]{legacy: legacyReader(), batch: batchReader()}
@@ -43,6 +47,26 @@ func TestLookupAndDelete(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, expectedAggregation, flows)
 	})
+}
+
+// A slot that starts while a read runs is new, even when that read saw a
+// packet of another flow after it, so the read's start is the next cut-off.
+func assertReadStart(t *testing.T, readStart, lastReadNS uint64) {
+	t.Helper()
+
+	assert.GreaterOrEqual(t, lastReadNS, readStart)
+	assert.LessOrEqual(t, lastReadNS, uint64(timing.MonoTimeNow()))
+}
+
+func TestBatchReaderKeepsTheCutOffAfterAFailedRead(t *testing.T) {
+	failing := &ebpfMapMock{}
+	failing.On("BatchLookupAndDelete", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Return(0, ebpf.ErrNotSupported)
+
+	fmd := &flowMapBatchReader{flowMap: failing, lastReadNS: 100}
+	_, err := fmd.lookupAndDeleteMap()
+	require.Error(t, err)
+	assert.EqualValues(t, 100, fmd.lastReadNS, "flows the failed read didn't reach would be dropped")
 }
 
 func TestAutoChoose_BatchSupported(t *testing.T) {

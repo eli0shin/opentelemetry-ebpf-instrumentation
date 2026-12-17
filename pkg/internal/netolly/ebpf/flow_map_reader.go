@@ -4,6 +4,8 @@
 package ebpf // import "go.opentelemetry.io/obi/pkg/internal/netolly/ebpf"
 import (
 	"log/slog"
+
+	"go.opentelemetry.io/obi/pkg/ebpf/timing"
 )
 
 // flowMapLegacyReader reads, aggregates and removes all the flows in the eBPF flows map.
@@ -15,7 +17,8 @@ type flowMapLegacyReader[IT mapIterator] struct {
 	log          *slog.Logger
 	flowMap      ebpfMap[IT]
 	cacheMaxSize int
-	lastReadNS   uint64
+	// lastReadNS is when the last read started
+	lastReadNS uint64
 }
 
 type ebpfMap[IT mapIterator] interface {
@@ -37,7 +40,7 @@ type mapIterator interface {
 // Race conditions here causes that some flows might be lost in high-load scenarios
 func (fmd *flowMapLegacyReader[IT]) lookupAndDeleteMap() (map[NetFlowId]*NetFlowMetrics, error) {
 	flows := make(map[NetFlowId]*NetFlowMetrics, fmd.cacheMaxSize)
-	oldestFlow := uint64(0)
+	readStartNS := uint64(timing.MonoTimeNow())
 
 	id := NetFlowId{}
 	var metrics []NetFlowMetrics
@@ -49,14 +52,10 @@ func (fmd *flowMapLegacyReader[IT]) lookupAndDeleteMap() (map[NetFlowId]*NetFlow
 		perCPUAggregated := &NetFlowMetrics{}
 		for i := range metrics {
 			mt := &metrics[i]
-			// eBPF hashmap values are not zeroed when the entry is removed. That causes that we
-			// might receive entries from previous collect-eviction timeslots.
-			// We need to check the flow time and discard old flows.
-			if mt.StartMonoTimeNs <= fmd.lastReadNS || mt.EndMonoTimeNs <= fmd.lastReadNS {
+			if isSlotFromBefore(mt, fmd.lastReadNS) {
 				continue
 			}
 			perCPUAggregated.Accumulate(mt)
-			oldestFlow = max(oldestFlow, mt.EndMonoTimeNs)
 		}
 		if perCPUAggregated.EndMonoTimeNs == 0 {
 			// no recent flows were accounted, skip
@@ -72,8 +71,6 @@ func (fmd *flowMapLegacyReader[IT]) lookupAndDeleteMap() (map[NetFlowId]*NetFlow
 		}
 		metrics = nil
 	}
-	if oldestFlow != 0 {
-		fmd.lastReadNS = oldestFlow
-	}
+	fmd.lastReadNS = readStartNS
 	return flows, nil
 }
