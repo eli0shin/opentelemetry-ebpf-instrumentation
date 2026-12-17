@@ -36,7 +36,7 @@ func (s *SockFlowFetcher) DebugEventsMap() *cebpf.Map {
 }
 
 func NewSockFlowFetcher(
-	_, _ int, _ flowdef.PortGuessPolicy, _ *config.EBPFTracer,
+	_, _ int, _ flowdef.PortGuessPolicy, _ string, _ *config.EBPFTracer,
 ) (*SockFlowFetcher, error) {
 	// avoids linter complaining
 	return nil, nil

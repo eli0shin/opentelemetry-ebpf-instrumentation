@@ -44,7 +44,7 @@ import (
 )
 
 // $BPF_CLANG and $BPF_CFLAGS are set by the Makefile.
-//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -type flow_metrics_t -type flow_id_t -type flow_record_t -type packet_count_t -type udp_server_key_t -type listener_key -target $BPF_TARGETS NetSk ../../../../bpf/netolly/flows_sock.c -- -I../../../../bpf
+//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -type flow_metrics_t -type flow_id_t -type flow_record_t -type packet_count_t -type udp_server_key_t -type listener_key -type conn_initiator_key_t -target $BPF_TARGETS NetSk ../../../../bpf/netolly/flows_sock.c -- -I../../../../bpf
 
 // udpFirstPacketDelay is how long after the agent starts a UDP flow must
 // first be seen for its first packet to name the initiator. Flows seen
@@ -73,10 +73,14 @@ type SockFlowFetcher struct {
 	log *slog.Logger
 	// seederMu is held through a whole seeding, which can wait for the
 	// Kubernetes informer, so it is separate from objectsMu
-	seederMu  sync.Mutex
-	seeder    *initiatorSeeder
-	objectsMu sync.Mutex
-	objects   *sockFilterObjects
+	seederMu sync.Mutex
+	seeder   *initiatorSeeder
+	// initiators is nil when no state directory is set. saveMu orders its
+	// saves, so that a periodic one can't replace the one Close makes.
+	initiators *initiatorStore
+	saveMu     sync.Mutex
+	objectsMu  sync.Mutex
+	objects    *sockFilterObjects
 	// packetSock is the AF_PACKET socket the filter is attached to, or -1
 	// once the fetcher closes
 	packetSock    int
@@ -87,6 +91,7 @@ type SockFlowFetcher struct {
 func NewSockFlowFetcher(
 	sampling, cacheMaxSize int,
 	portGuessPolicy flowdef.PortGuessPolicy,
+	stateDir string,
 	cfg *config.EBPFTracer,
 ) (*SockFlowFetcher, error) {
 	startTime := uint64(timing.MonoTimeNow())
@@ -144,6 +149,10 @@ func NewSockFlowFetcher(
 			"error", err)
 	}
 
+	// The previous agent's initiators go in before the filter sees a packet,
+	// which would record a running UDP flow as one of unknown initiator.
+	initiators := restoreInitiators(stateDir, objects.ConnInitiators)
+
 	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW, int(htons(unix.ETH_P_ALL)))
 	if err == nil {
 		ssoErr := syscall.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ATTACH_BPF, objects.ObiSocketFilter.FD())
@@ -164,6 +173,7 @@ func NewSockFlowFetcher(
 		objects:       &objects,
 		packetSock:    fd,
 		seeder:        seeder,
+		initiators:    initiators,
 		ringbufReader: flows,
 		flowMapReader: chooseMapReader(cfg.ForceBPFMapReader, objects.AggregatedFlows, cacheMaxSize, startTime),
 	}, nil
@@ -201,6 +211,95 @@ func (m *SockFlowFetcher) seedInitiators() bool {
 	m.log.Debug("seeded connection initiators", "duration", time.Since(start))
 
 	return true
+}
+
+// restoreInitiators puts the initiators a previous agent saved in stateDir
+// into m, and returns the store to save them to, or nil if there is none.
+func restoreInitiators(stateDir string, m *ebpf.Map) *initiatorStore {
+	store, err := newInitiatorStore(stateDir)
+	if err != nil {
+		tlog().Warn("can't keep connection initiators across restarts", "error", err)
+		return nil
+	}
+	if store == nil {
+		return nil
+	}
+
+	if err := store.restore(m); err != nil {
+		tlog().Warn("can't restore the connection initiators of the previous agent", "error", err)
+	}
+
+	return store
+}
+
+// SaveInitiators saves the recorded connection initiators to the state
+// directory every initiatorsSaveInterval, until ctx is done. Close saves them
+// too; saving as it goes keeps them when the agent stops without closing.
+func (m *SockFlowFetcher) SaveInitiators(ctx context.Context) {
+	if m.initiators == nil {
+		return
+	}
+
+	ticker := time.NewTicker(initiatorsSaveInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		if !m.saveInitiators() {
+			return
+		}
+	}
+}
+
+// saveInitiators returns false once the fetcher closes. It holds objectsMu
+// only to read the map, so that writing the file doesn't hold up flow eviction.
+func (m *SockFlowFetcher) saveInitiators() bool {
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
+
+	records, open, err := m.readInitiators()
+	if !open {
+		return false
+	}
+	if err == nil {
+		err = m.initiators.save(records)
+	}
+	if err != nil {
+		m.log.Warn("can't save connection initiators", "error", err)
+	}
+
+	return true
+}
+
+// readInitiators returns open false once the fetcher closes.
+func (m *SockFlowFetcher) readInitiators() (records []initiatorRecord, open bool, err error) {
+	m.objectsMu.Lock()
+	defer m.objectsMu.Unlock()
+	if m.objects == nil {
+		return nil, false, nil
+	}
+
+	records, err = readRecords(m.objects.ConnInitiators)
+	return records, true, err
+}
+
+// saveFinalInitiators saves the initiators of a closing fetcher's map, after
+// any periodic save.
+func (m *SockFlowFetcher) saveFinalInitiators(connInitiators *ebpf.Map) error {
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
+
+	records, err := readRecords(connInitiators)
+	if err != nil {
+		return err
+	}
+
+	return m.initiators.save(records)
 }
 
 func printVerifierErrorInfo(err error) {
@@ -259,6 +358,12 @@ func (m *SockFlowFetcher) Close() error {
 
 	if packetSock >= 0 {
 		if err := unix.Close(packetSock); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	// with the filter detached, the initiators are saved as they finally are
+	if obj != nil && m.initiators != nil {
+		if err := m.saveFinalInitiators(obj.ConnInitiators); err != nil {
 			errs = append(errs, err)
 		}
 	}

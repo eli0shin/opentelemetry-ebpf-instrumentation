@@ -2411,6 +2411,11 @@
           "description": "Specify the source type for network events, e.g tc or socket_filter. The tc implementation cannot be used when there are other tc eBPF probes, e.g. Cilium CNI.",
           "default": "socket_filter",
           "x-env-var": "OTEL_EBPF_NETWORK_SOURCE"
+        },
+        "state_dir": {
+          "type": "string",
+          "description": "Is a directory where the agent keeps the initiator of each connection it has recorded, so that after a restart or an upgrade it still knows the direction of the connections that were open before it started. Only the socket_filter source uses it. Default: empty, keeping nothing.",
+          "x-env-var": "OTEL_EBPF_NETWORK_STATE_DIR"
         }
       },
       "type": "object"
