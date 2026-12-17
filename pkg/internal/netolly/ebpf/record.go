@@ -38,7 +38,10 @@ type Record struct {
 	// NOTE: id is unexported to prevent accidental use of its some fields,
 	// which are duplicated in CommonAttrs to be aligned with statsolly.
 	// Use FlowID() to access for dedup.
-	id      NetFlowId
+	id NetFlowId
+	// wireID is the flow ID as the socket filter saw it, which SetEnds
+	// leaves unchanged
+	wireID  NetFlowId
 	Metrics NetFlowMetrics
 
 	// Attrs of the flow record: source/destination, OBI IP, etc...
@@ -58,6 +61,12 @@ type NetAttrs struct {
 // FlowID returns the eBPF flow ID, used as the deduplication map key.
 func (r *Record) FlowID() NetFlowId {
 	return r.id
+}
+
+// WireID returns the flow ID as the socket filter saw it, on its interface
+// and before any SetEnds. The deduper tells a flow's copies apart by it.
+func (r *Record) WireID() NetFlowId {
+	return r.wireID
 }
 
 // SetEnds replaces the flow's source and destination. A NAT'd flow takes its
@@ -87,6 +96,7 @@ func NewRecord(
 ) *Record {
 	return &Record{
 		id:      key,
+		wireID:  key,
 		Metrics: metrics,
 		CommonAttrs: pipe.CommonAttrs{
 			SrcPort: key.SrcPort,

@@ -62,8 +62,9 @@ type deduperCache struct {
 }
 
 type entry struct {
-	key        ebpf.NetFlowId
-	ifIndex    uint32
+	key ebpf.NetFlowId
+	// wireID is the forwarded copy's flow ID as the socket filter saw it
+	wireID     ebpf.NetFlowId
 	expiryTime time.Time
 }
 
@@ -93,7 +94,7 @@ func DeduperProvider(dd *Deduper, input, output *msg.Queue[[]*ebpf.Record]) swar
 				cache.removeExpired()
 				fwd := make([]*ebpf.Record, 0, len(records))
 				for _, record := range records {
-					if cache.isDupe(record.FlowID()) {
+					if cache.isDupe(record.FlowID(), record.WireID()) {
 						continue
 					}
 					// Before forwarding, unset the non-common fields of deduplicate flows.
@@ -113,8 +114,10 @@ func DeduperProvider(dd *Deduper, input, output *msg.Queue[[]*ebpf.Record]) swar
 }
 
 // isDupe returns whether the passed record has been already checked for duplicate for
-// another interface
-func (c *deduperCache) isDupe(key ebpf.NetFlowId) bool {
+// another interface, or for another copy on the same interface: a NAT'd flow
+// shows its tuples before and after NAT on an interface that routes it back
+// out, and the NAT resolver gives both the same key.
+func (c *deduperCache) isDupe(key, wireID ebpf.NetFlowId) bool {
 	rk := key
 	// zeroes fields from key that should be ignored from the flow comparison
 	rk.IfIndex = 0
@@ -124,15 +127,15 @@ func (c *deduperCache) isDupe(key ebpf.NetFlowId) bool {
 		fEntry := ele.Value.(*entry)
 		fEntry.expiryTime = timeNow().Add(c.expire)
 		c.entries.MoveToFront(ele)
-		// The input flow is duplicate if its interface is different to the interface
-		// of the non-duplicate flow that was first registered in the cache
-		return fEntry.ifIndex != key.IfIndex
+		// The input flow is duplicate if it isn't the copy, on its interface,
+		// that was first registered in the cache
+		return fEntry.wireID != wireID
 	}
 	// The flow has not been accounted previously (or was forgotten after expiration)
 	// so we register it for that concrete interface
 	e := entry{
 		key:        rk,
-		ifIndex:    key.IfIndex,
+		wireID:     wireID,
 		expiryTime: timeNow().Add(c.expire),
 	}
 	c.ifaces[rk] = c.entries.PushFront(&e)

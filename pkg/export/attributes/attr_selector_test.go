@@ -45,6 +45,7 @@ func TestFor(t *testing.T) {
 		"src.address",
 		"src.name",
 		"src.port",
+		"src.udp_server",
 	}, p.For(NetworkFlow))
 }
 
@@ -78,6 +79,7 @@ func TestFor_GlobEntries(t *testing.T) {
 		"src.address",
 		"src.name",
 		"src.port",
+		"src.udp_server",
 	}, p.For(NetworkFlow))
 }
 
@@ -129,6 +131,7 @@ func TestFor_GlobEntries_Order(t *testing.T) {
 		"src.address",
 		"src.name",
 		"src.port",
+		"src.udp_server",
 	}, p.For(NetworkFlow))
 }
 
@@ -168,6 +171,7 @@ func TestFor_KubeDisabled(t *testing.T) {
 		"obi.ip",
 		"src.address",
 		"src.name",
+		"src.udp_server",
 	}, p.For(NetworkFlow))
 }
 

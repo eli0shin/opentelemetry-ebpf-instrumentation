@@ -153,6 +153,58 @@ func TestNATResolverLetsTheDeduperCountEachPacketOnce(t *testing.T) {
 	assert.Equal(t, uint8(ebpf.InitiatorDst), records[1].Metrics.Initiator)
 }
 
+// A NodePort connection routed back out the interface it came in on shows
+// that interface its tuples before and after NAT, which resolve to the same
+// ends. Whichever copy comes first, only it is counted.
+func TestNATResolverLetsTheDeduperCountCopiesOnOneInterfaceOnce(t *testing.T) {
+	client := mapped("192.168.1.50", 51000)
+	nodePort := mapped("10.77.10.68", 30080)
+	backend := mapped("10.244.2.9", 8080)
+	masqueraded := mapped("10.77.10.68", 40001)
+
+	nodePortEntry := NATEntry{
+		Original: NATTuple{Protocol: uint8(transport.TCP), Src: client, Dst: nodePort},
+		Reply:    NATTuple{Protocol: uint8(transport.TCP), Src: backend, Dst: masqueraded},
+	}
+	preNAT := func() *ebpf.Record { return tcpRecord(eth0IfIndex, client, nodePort, 0) }
+	postNAT := func() *ebpf.Record { return tcpRecord(eth0IfIndex, masqueraded, backend, 0) }
+
+	for _, tc := range []struct {
+		name   string
+		copies func() []*ebpf.Record
+	}{
+		{name: "before NAT first", copies: func() []*ebpf.Record { return []*ebpf.Record{preNAT(), postNAT()} }},
+		{name: "after NAT first", copies: func() []*ebpf.Record { return []*ebpf.Record{postNAT(), preNAT()} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := msg.NewQueue[[]*ebpf.Record](msg.ChannelBufferLen(10))
+			resolved := msg.NewQueue[[]*ebpf.Record](msg.ChannelBufferLen(10))
+			output := msg.NewQueue[[]*ebpf.Record](msg.ChannelBufferLen(10))
+			exported := output.Subscribe()
+
+			resolver, err := NATResolverProvider(func() ([]NATEntry, error) {
+				return []NATEntry{nodePortEntry}, nil
+			}, input, resolved)(t.Context())
+			require.NoError(t, err)
+			deduper, err := DeduperProvider(&Deduper{Type: flowdef.DeduperFirstCome, FCTTL: time.Minute},
+				resolved, output)(t.Context())
+			require.NoError(t, err)
+			go resolver(t.Context())
+			go deduper(t.Context())
+
+			// a second batch, as the next eviction period brings
+			for range 2 {
+				input.Send(tc.copies())
+
+				records := testutil.ReadChannel(t, exported, timeout)
+				require.Len(t, records, 1)
+				assert.Equal(t, [2]netip.AddrPort{client, backend}, ends(records[0]))
+				assert.Equal(t, uint8(ebpf.InitiatorSrc), records[0].Metrics.Initiator)
+			}
+		})
+	}
+}
+
 func TestNATResolverPassesFlowsWhileConntrackCantBeRead(t *testing.T) {
 	input := msg.NewQueue[[]*ebpf.Record](msg.ChannelBufferLen(10))
 	output := msg.NewQueue[[]*ebpf.Record](msg.ChannelBufferLen(10))
