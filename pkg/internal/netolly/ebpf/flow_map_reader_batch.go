@@ -6,6 +6,8 @@ import (
 	"errors"
 
 	"github.com/cilium/ebpf"
+
+	"go.opentelemetry.io/obi/pkg/ebpf/timing"
 )
 
 // TODO: make configurable
@@ -13,7 +15,8 @@ const defaultReadBatchLen = 1024
 
 // flowMapBatchReader reads, aggregates and removes all the flows in the eBPF flows map
 type flowMapBatchReader struct {
-	flowMap      ebpfBatchMap
+	flowMap ebpfBatchMap
+	// lastReadNS is when the last complete read started
 	lastReadNS   uint64
 	cacheMaxSize int
 
@@ -34,17 +37,15 @@ type ebpfBatchMap interface {
 // and the value is the aggregated time and metrics for all the packets of this flow.
 func (fmd *flowMapBatchReader) lookupAndDeleteMap() (map[NetFlowId]*NetFlowMetrics, error) {
 	flows := make(map[NetFlowId]*NetFlowMetrics, fmd.cacheMaxSize)
-	oldestFlow := uint64(0)
+	readStartNS := uint64(timing.MonoTimeNow())
 	cursor := ebpf.MapBatchCursor{}
 	for {
 		n, err := fmd.flowMap.BatchLookupAndDelete(&cursor, fmd.cachedKeys, fmd.cachedValues, nil)
-		oldestFlow = max(oldestFlow, fmd.aggregateBatch(n, fmd.cachedKeys, fmd.cachedValues, flows))
+		fmd.aggregateBatch(n, fmd.cachedKeys, fmd.cachedValues, flows)
 		if err != nil {
-			if oldestFlow != 0 {
-				fmd.lastReadNS = oldestFlow
-			}
 			if errors.Is(err, ebpf.ErrKeyNotExist) {
 				// reaching the end of the map. We can stop reading
+				fmd.lastReadNS = readStartNS
 				return flows, nil
 			}
 			return flows, err
@@ -52,22 +53,17 @@ func (fmd *flowMapBatchReader) lookupAndDeleteMap() (map[NetFlowId]*NetFlowMetri
 	}
 }
 
-func (fmd *flowMapBatchReader) aggregateBatch(n int, keys []NetFlowId, values []NetFlowMetrics, flows map[NetFlowId]*NetFlowMetrics) uint64 {
+func (fmd *flowMapBatchReader) aggregateBatch(n int, keys []NetFlowId, values []NetFlowMetrics, flows map[NetFlowId]*NetFlowMetrics) {
 	vi := 0
-	oldestFlow := uint64(0)
 	for ki := range n {
 		perCPUAggregated := &NetFlowMetrics{}
 		for range fmd.possibleCPUs {
 			mt := &values[vi]
 			vi++
-			// eBPF hashmap values are not zeroed when the entry is removed. That causes that we
-			// might receive entries from previous collect-eviction timeslots.
-			// We need to check the flow time and discard old flows.
-			if mt.StartMonoTimeNs <= fmd.lastReadNS || mt.EndMonoTimeNs <= fmd.lastReadNS {
+			if isSlotFromBefore(mt, fmd.lastReadNS) {
 				continue
 			}
 			perCPUAggregated.Accumulate(mt)
-			oldestFlow = max(oldestFlow, mt.EndMonoTimeNs)
 		}
 		if perCPUAggregated.EndMonoTimeNs == 0 {
 			// no recent flows were accounted, skip
@@ -81,5 +77,4 @@ func (fmd *flowMapBatchReader) aggregateBatch(n int, keys []NetFlowId, values []
 			flows[keys[ki]] = perCPUAggregated
 		}
 	}
-	return oldestFlow
 }
