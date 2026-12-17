@@ -82,6 +82,20 @@ attributes:
     stability: development
     brief: Whether the flow is the request or response side, derived from initiator / port heuristics.
 
+  - key: src.udp_server
+    type: boolean
+    stability: development
+    brief: >
+      Whether the source end of a UDP flow is a socket bound to its port on
+      the reporting host. False when that end is on another host.
+
+  - key: dst.udp_server
+    type: boolean
+    stability: development
+    brief: >
+      Whether the destination end of a UDP flow is a socket bound to its port
+      on the reporting host. False when that end is on another host.
+
   - key: src.zone
     type: string
     stability: development

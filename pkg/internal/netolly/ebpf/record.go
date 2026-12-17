@@ -24,6 +24,7 @@ package ebpf // import "go.opentelemetry.io/obi/pkg/internal/netolly/ebpf"
 import (
 	"encoding/binary"
 	"io"
+	"net/netip"
 
 	"go.opentelemetry.io/obi/pkg/internal/pipe"
 )
@@ -37,7 +38,10 @@ type Record struct {
 	// NOTE: id is unexported to prevent accidental use of its some fields,
 	// which are duplicated in CommonAttrs to be aligned with statsolly.
 	// Use FlowID() to access for dedup.
-	id      NetFlowId
+	id NetFlowId
+	// wireID is the flow ID as the socket filter saw it, which SetEnds
+	// leaves unchanged
+	wireID  NetFlowId
 	Metrics NetFlowMetrics
 
 	// Attrs of the flow record: source/destination, OBI IP, etc...
@@ -59,6 +63,27 @@ func (r *Record) FlowID() NetFlowId {
 	return r.id
 }
 
+// WireID returns the flow ID as the socket filter saw it, on its interface
+// and before any SetEnds. The deduper tells a flow's copies apart by it.
+func (r *Record) WireID() NetFlowId {
+	return r.wireID
+}
+
+// SetEnds replaces the flow's source and destination. A NAT'd flow takes its
+// connection's true ends, so that its copies before and after NAT share one
+// FlowID.
+func (r *Record) SetEnds(src, dst netip.AddrPort) {
+	r.id.SrcIp.In6U.U6Addr8 = src.Addr().As16()
+	r.id.SrcPort = src.Port()
+	r.id.DstIp.In6U.U6Addr8 = dst.Addr().As16()
+	r.id.DstPort = dst.Port()
+
+	r.CommonAttrs.SrcAddr = pipe.IPAddr(r.id.SrcIp.In6U.U6Addr8)
+	r.CommonAttrs.SrcPort = src.Port()
+	r.CommonAttrs.DstAddr = pipe.IPAddr(r.id.DstIp.In6U.U6Addr8)
+	r.CommonAttrs.DstPort = dst.Port()
+}
+
 // SetIfIndexUnset marks the interface index as unset (post-deduplication).
 func (r *Record) SetIfIndexUnset() {
 	r.id.IfIndex = InterfaceUnset
@@ -71,6 +96,7 @@ func NewRecord(
 ) *Record {
 	return &Record{
 		id:      key,
+		wireID:  key,
 		Metrics: metrics,
 		CommonAttrs: pipe.CommonAttrs{
 			SrcPort: key.SrcPort,
@@ -93,6 +119,7 @@ func (fm *NetFlowMetrics) Accumulate(src *NetFlowMetrics) {
 		// set IfaceDirection here, because the correct value is in the first packet only
 		fm.IfaceDirection = src.IfaceDirection
 		fm.Initiator = src.Initiator
+		fm.ServerEnds = src.ServerEnds
 	}
 	if fm.EndMonoTimeNs == 0 || fm.EndMonoTimeNs < src.EndMonoTimeNs {
 		fm.EndMonoTimeNs = src.EndMonoTimeNs

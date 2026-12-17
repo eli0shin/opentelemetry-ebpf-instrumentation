@@ -177,6 +177,11 @@ const (
 	// IfaceDirection values: ingress or egress
 	IfaceDirection = Name("iface.direction")
 
+	// SrcUDPServer and DstUDPServer: whether that end of a UDP flow is a
+	// socket bound to its port on the reporting host
+	SrcUDPServer = Name("src.udp_server")
+	DstUDPServer = Name("dst.udp_server")
+
 	K8sSrcOwnerName = Name("k8s.src.owner.name")
 	K8sSrcNamespace = Name("k8s.src.namespace")
 	K8sDstOwnerName = Name("k8s.dst.owner.name")

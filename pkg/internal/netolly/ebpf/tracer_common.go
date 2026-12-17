@@ -20,5 +20,9 @@ const (
 	InitiatorSrc = 1
 	InitiatorDst = 2
 
+	// ServerEndSrc and ServerEndDst are the server_ends bits in flows_common.h
+	ServerEndSrc = 1 << 0
+	ServerEndDst = 1 << 1
+
 	InterfaceUnset = 0xFFFFFFFF
 )

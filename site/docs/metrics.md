@@ -1159,6 +1159,7 @@ Total bytes observed per network flow, grouped by the configured attribute selec
 | `dst.country` | string | `conditionally_required`: if the GeoIP database is configured | development | ISO country code of the destination endpoint, from GeoIP lookup. | US |
 | `dst.name` | string | `opt_in` | development | Resolved name (DNS or workload) for the destination endpoint. | users-api |
 | `dst.port` | int | `opt_in` | development | Destination TCP/UDP port. |  |
+| `dst.udp_server` | boolean | `opt_in` | development | Whether the destination end of a UDP flow is a socket bound to its port on the reporting host. False when that end is on another host. |  |
 | `dst.zone` | string | `opt_in` | development | Zone label attached to the destination side. | us-east-1b |
 | `iface.direction` | enum | `recommended`: if flow deduplication is disabled | development | Direction of the flow relative to the interface. | ingress; egress |
 | `iface` | string | `recommended`: if flow deduplication is disabled | development | Network interface the flow was observed on. | eth0 |
@@ -1191,6 +1192,7 @@ Total bytes observed per network flow, grouped by the configured attribute selec
 | `src.country` | string | `conditionally_required`: if the GeoIP database is configured | development | ISO country code of the source endpoint, from GeoIP lookup. | US |
 | `src.name` | string | `opt_in` | development | Resolved name (DNS or workload) for the source endpoint. | frontend |
 | `src.port` | int | `opt_in` | development | Source TCP/UDP port. |  |
+| `src.udp_server` | boolean | `opt_in` | development | Whether the source end of a UDP flow is a socket bound to its port on the reporting host. False when that end is on another host. |  |
 | `src.zone` | string | `opt_in` | development | Zone label attached to the source side (e.g. cloud availability zone). | us-east-1a |
 | `transport` | string | `opt_in` | development | Transport protocol of the flow (e.g. TCP, UDP). | TCP |
 
@@ -1212,6 +1214,7 @@ Total packets observed per network flow, grouped by the configured attribute sel
 | `dst.country` | string | `conditionally_required`: if the GeoIP database is configured | development | ISO country code of the destination endpoint, from GeoIP lookup. | US |
 | `dst.name` | string | `opt_in` | development | Resolved name (DNS or workload) for the destination endpoint. | users-api |
 | `dst.port` | int | `opt_in` | development | Destination TCP/UDP port. |  |
+| `dst.udp_server` | boolean | `opt_in` | development | Whether the destination end of a UDP flow is a socket bound to its port on the reporting host. False when that end is on another host. |  |
 | `dst.zone` | string | `opt_in` | development | Zone label attached to the destination side. | us-east-1b |
 | `iface.direction` | enum | `recommended`: if flow deduplication is disabled | development | Direction of the flow relative to the interface. | ingress; egress |
 | `iface` | string | `recommended`: if flow deduplication is disabled | development | Network interface the flow was observed on. | eth0 |
@@ -1244,6 +1247,7 @@ Total packets observed per network flow, grouped by the configured attribute sel
 | `src.country` | string | `conditionally_required`: if the GeoIP database is configured | development | ISO country code of the source endpoint, from GeoIP lookup. | US |
 | `src.name` | string | `opt_in` | development | Resolved name (DNS or workload) for the source endpoint. | frontend |
 | `src.port` | int | `opt_in` | development | Source TCP/UDP port. |  |
+| `src.udp_server` | boolean | `opt_in` | development | Whether the source end of a UDP flow is a socket bound to its port on the reporting host. False when that end is on another host. |  |
 | `src.zone` | string | `opt_in` | development | Zone label attached to the source side (e.g. cloud availability zone). | us-east-1a |
 | `transport` | string | `opt_in` | development | Transport protocol of the flow (e.g. TCP, UDP). | TCP |
 
@@ -1265,6 +1269,7 @@ Total bytes for flows that cross a zone boundary (`src.zone` != `dst.zone`). Emi
 | `dst.country` | string | `conditionally_required`: if the GeoIP database is configured | development | ISO country code of the destination endpoint, from GeoIP lookup. | US |
 | `dst.name` | string | `opt_in` | development | Resolved name (DNS or workload) for the destination endpoint. | users-api |
 | `dst.port` | int | `opt_in` | development | Destination TCP/UDP port. |  |
+| `dst.udp_server` | boolean | `opt_in` | development | Whether the destination end of a UDP flow is a socket bound to its port on the reporting host. False when that end is on another host. |  |
 | `dst.zone` | string | `conditionally_required`: if availability-zone decoration is enabled | development | Zone label attached to the destination side. | us-east-1b |
 | `iface.direction` | enum | `opt_in` | development | Direction of the flow relative to the interface. | ingress; egress |
 | `iface` | string | `opt_in` | development | Network interface the flow was observed on. | eth0 |
@@ -1297,6 +1302,7 @@ Total bytes for flows that cross a zone boundary (`src.zone` != `dst.zone`). Emi
 | `src.country` | string | `conditionally_required`: if the GeoIP database is configured | development | ISO country code of the source endpoint, from GeoIP lookup. | US |
 | `src.name` | string | `opt_in` | development | Resolved name (DNS or workload) for the source endpoint. | frontend |
 | `src.port` | int | `opt_in` | development | Source TCP/UDP port. |  |
+| `src.udp_server` | boolean | `opt_in` | development | Whether the source end of a UDP flow is a socket bound to its port on the reporting host. False when that end is on another host. |  |
 | `src.zone` | string | `conditionally_required`: if availability-zone decoration is enabled | development | Zone label attached to the source side (e.g. cloud availability zone). | us-east-1a |
 | `transport` | string | `opt_in` | development | Transport protocol of the flow (e.g. TCP, UDP). | TCP |
 

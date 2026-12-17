@@ -118,6 +118,14 @@ func (r recordGetters) get(name attr.Name) (attributes.Getter[*Record, attribute
 		getter = func(r *Record) attribute.KeyValue {
 			return attribute.Int(string(attr.ServerPort), int(serverPort(r, guesser)))
 		}
+	case attr.SrcUDPServer:
+		getter = func(r *Record) attribute.KeyValue {
+			return attribute.Bool(string(attr.SrcUDPServer), r.Metrics.ServerEnds&ServerEndSrc != 0)
+		}
+	case attr.DstUDPServer:
+		getter = func(r *Record) attribute.KeyValue {
+			return attribute.Bool(string(attr.DstUDPServer), r.Metrics.ServerEnds&ServerEndDst != 0)
+		}
 	case attr.SrcZone:
 		getter = func(r *Record) attribute.KeyValue {
 			return attribute.String(string(attr.SrcZone), r.CommonAttrs.SrcZone)

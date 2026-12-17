@@ -4,6 +4,8 @@
 package ebpf
 
 import (
+	"errors"
+	"log/slog"
 	"net/netip"
 	"testing"
 
@@ -11,11 +13,13 @@ import (
 )
 
 const (
-	testHostNetNS = 4026531840
-	testPodNetNS  = 4026532001
-	testLXCNetNS  = 4026532002
-	testPodPID    = 1234
-	testLXCPID    = 5678
+	testHostNetNS    = 4026531840
+	testPodNetNS     = 4026532001
+	testMacvlanNetNS = 4026532002
+	testHostPID      = 1
+	testPodPID       = 1234
+	testMacvlanPID   = 5678
+	testExitedPID    = 9999
 )
 
 func listenerKey(addr netip.Addr, netns uint32, port uint16) NetSkListenerKey {
@@ -25,47 +29,76 @@ func listenerKey(addr netip.Addr, netns uint32, port uint16) NetSkListenerKey {
 	return key
 }
 
-func TestUDPServerKeys(t *testing.T) {
-	hostAddrs := []netip.Addr{netip.MustParseAddr("10.77.10.5"), netip.MustParseAddr("fd00::5")}
-	podAddr := netip.MustParseAddr("10.244.1.7")
+var (
+	hostAddrs = []netip.Addr{netip.MustParseAddr("10.77.10.5"), netip.MustParseAddr("fd00::5")}
+	podAddr   = netip.MustParseAddr("10.244.1.7")
+	// a pod with a macvlan leg on the LAN besides its Kubernetes address
+	macvlanPodAddrs = []netip.Addr{netip.MustParseAddr("10.244.1.8"), netip.MustParseAddr("10.77.30.55")}
+)
 
-	resolver := udpBindAddrs{
-		hostNetNS: testHostNetNS,
-		hostAddrs: hostAddrs,
-		podIPs: func(pid uint32) []netip.Addr {
-			if pid == testPodPID {
-				return []netip.Addr{podAddr}
-			}
-			return nil
-		},
+func testNetNSAddrs(pid uint32) ([]netip.Addr, error) {
+	switch pid {
+	case testHostPID:
+		return hostAddrs, nil
+	case testPodPID:
+		return []netip.Addr{podAddr}, nil
+	case testMacvlanPID:
+		return macvlanPodAddrs, nil
+	default:
+		return nil, errors.New("no such process")
 	}
+}
+
+func TestUDPServerKeys(t *testing.T) {
+	resolver := newUDPBindAddrs(slog.Default(), testNetNSAddrs)
 
 	wildcard := netip.IPv6Unspecified()
 	explicit := netip.MustParseAddr("192.168.1.20")
 
 	keys := resolver.udpServerKeys(map[NetSkListenerKey]uint32{
-		listenerKey(wildcard, testHostNetNS, 53):   1,
-		listenerKey(wildcard, testPodNetNS, 5353):  testPodPID,
-		listenerKey(wildcard, testLXCNetNS, 1900):  testLXCPID,
-		listenerKey(explicit, testLXCNetNS, 51820): testLXCPID,
+		listenerKey(wildcard, testHostNetNS, 53):      testHostPID,
+		listenerKey(wildcard, testPodNetNS, 5353):     testPodPID,
+		listenerKey(wildcard, testMacvlanNetNS, 5540): testMacvlanPID,
+		listenerKey(explicit, testPodNetNS, 51820):    testPodPID,
 	})
 
 	assert.Equal(t, map[NetSkUdpServerKeyT]struct{}{
-		udpServerKey(hostAddrs[0], 53): {},
-		udpServerKey(hostAddrs[1], 53): {},
-		udpServerKey(podAddr, 5353):    {},
-		udpServerKey(explicit, 51820):  {},
+		udpServerKey(hostAddrs[0], 53):         {},
+		udpServerKey(hostAddrs[1], 53):         {},
+		udpServerKey(podAddr, 5353):            {},
+		udpServerKey(macvlanPodAddrs[0], 5540): {},
+		udpServerKey(macvlanPodAddrs[1], 5540): {},
+		udpServerKey(explicit, 51820):          {},
 	}, keys)
 }
 
-func TestUDPServerKeysWithoutKubernetes(t *testing.T) {
-	resolver := udpBindAddrs{hostNetNS: testHostNetNS}
+func TestUDPServerKeysSkipANamespaceThatCantBeRead(t *testing.T) {
+	resolver := newUDPBindAddrs(slog.Default(), testNetNSAddrs)
+	explicit := netip.MustParseAddr("10.244.1.9")
 
 	keys := resolver.udpServerKeys(map[NetSkListenerKey]uint32{
-		listenerKey(netip.IPv6Unspecified(), testPodNetNS, 5353): testPodPID,
+		listenerKey(netip.IPv6Unspecified(), testPodNetNS, 5353): testExitedPID,
+		listenerKey(explicit, testPodNetNS, 51820):               testExitedPID,
 	})
 
-	assert.Empty(t, keys)
+	assert.Equal(t, map[NetSkUdpServerKeyT]struct{}{udpServerKey(explicit, 51820): {}}, keys)
+	assert.Empty(t, resolver.localAddrs())
+}
+
+func TestLocalAddrsCoverEveryNamespaceRead(t *testing.T) {
+	resolver := newUDPBindAddrs(slog.Default(), testNetNSAddrs)
+	resolver.netNS(testHostNetNS, testHostPID)
+
+	resolver.udpServerKeys(map[NetSkListenerKey]uint32{
+		listenerKey(netip.MustParseAddr("10.77.30.55"), testMacvlanNetNS, 5540): testMacvlanPID,
+	})
+
+	assert.Equal(t, map[[16]byte]struct{}{
+		hostAddrs[0].As16():       {},
+		hostAddrs[1].As16():       {},
+		macvlanPodAddrs[0].As16(): {},
+		macvlanPodAddrs[1].As16(): {},
+	}, resolver.localAddrs())
 }
 
 func TestUDPServerKeyMapsIPv4(t *testing.T) {

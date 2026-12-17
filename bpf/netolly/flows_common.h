@@ -43,6 +43,9 @@
 
 #define INITIATOR_UNKNOWN 0
 
+// In flow_metrics, the bits of server_ends
+enum { SERVER_END_SRC = 1 << 0, SERVER_END_DST = 1 << 1 };
+
 // Common Ringbuffer as a conduit for ingress/egress flows to userspace
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -122,6 +125,18 @@ struct {
     __uint(pinning, OBI_PIN_INTERNAL);
 } udp_servers SEC(".maps");
 
+enum { k_max_local_addrs = 1 << 13 };
+
+// Key: an address of a network namespace on this host, written by user space.
+// Value: unused.
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, struct in6_addr);
+    __type(value, u8);
+    __uint(max_entries, k_max_local_addrs);
+    __uint(pinning, OBI_PIN_INTERNAL);
+} local_addrs SEC(".maps");
+
 const u8 ip4in6[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
 
 // Constant definitions, to be overridden by the invoker
@@ -186,16 +201,43 @@ static __always_inline bool is_udp_server(const struct in6_addr *addr, const u16
     return bpf_map_lookup_elem(&udp_servers, &key) != NULL;
 }
 
-// The end that isn't a UDP server initiated the flow. Returns INITIATOR_SRC,
-// INITIATOR_DST, or INITIATOR_UNKNOWN when neither or both ends are servers.
-static __always_inline u8 udp_server_initiator(const flow_id *id) {
-    const bool src_is_server = is_udp_server(&id->src_ip, id->src_port);
-    const bool dst_is_server = is_udp_server(&id->dst_ip, id->dst_port);
+// Which ends of a UDP flow are servers on this host, as SERVER_END_* bits.
+static __always_inline u8 udp_server_ends(const flow_id *id) {
+    if (!tracks_udp_initiator(id)) {
+        return 0;
+    }
 
-    if (src_is_server == dst_is_server) {
+    u8 ends = 0;
+    if (is_udp_server(&id->src_ip, id->src_port)) {
+        ends |= SERVER_END_SRC;
+    }
+    if (is_udp_server(&id->dst_ip, id->dst_port)) {
+        ends |= SERVER_END_DST;
+    }
+    return ends;
+}
+
+// udp_servers only knows this host's servers. A remote end on the server's own
+// port may be serving that port too, as peers do (corosync, mDNS, NTP).
+static __always_inline bool
+may_be_peer(const struct in6_addr *addr, const u16 port, const u16 server_port) {
+    return port == server_port && bpf_map_lookup_elem(&local_addrs, addr) == NULL;
+}
+
+// The end that isn't a UDP server initiated the flow. Returns INITIATOR_SRC,
+// INITIATOR_DST, or INITIATOR_UNKNOWN when both ends are servers or the other
+// end may be a peer.
+static __always_inline u8 udp_server_initiator(const flow_id *id, const u8 server_ends) {
+    switch (server_ends) {
+    case SERVER_END_DST:
+        return may_be_peer(&id->src_ip, id->src_port, id->dst_port) ? INITIATOR_UNKNOWN
+                                                                    : INITIATOR_SRC;
+    case SERVER_END_SRC:
+        return may_be_peer(&id->dst_ip, id->dst_port, id->src_port) ? INITIATOR_UNKNOWN
+                                                                    : INITIATOR_DST;
+    default:
         return INITIATOR_UNKNOWN;
     }
-    return dst_is_server ? INITIATOR_SRC : INITIATOR_DST;
 }
 
 // UDP has no handshake, so the first packet's source initiated the flow, as
@@ -210,15 +252,15 @@ static __always_inline u8 udp_first_packet_initiator(const u8 low_is_src) {
 
 // returns INITIATOR_SRC or INITIATOR_DST, but might return INITIATOR_UNKNOWN
 // if the connection initiator couldn't be found. The user-space OBI pipeline
-// will handle this last case heuristically
-static inline u8 get_connection_initiator(flow_id *id, u16 flags) {
-    const bool track_udp = tracks_udp_initiator(id);
-    if (track_udp) {
-        const u8 server_initiator = udp_server_initiator(id);
-        if (server_initiator != INITIATOR_UNKNOWN) {
-            return server_initiator;
-        }
+// will handle this last case heuristically. server_ends comes from
+// udp_server_ends: a UDP flow with a server end takes its initiator from the
+// servers alone, so peers stay INITIATOR_UNKNOWN.
+static inline u8 get_connection_initiator(flow_id *id, u16 flags, const u8 server_ends) {
+    if (server_ends != 0) {
+        return udp_server_initiator(id, server_ends);
     }
+
+    const bool track_udp = tracks_udp_initiator(id);
 
     conn_initiator_key initiator_key;
     // from the initiator_key with sorted ip/ports, know the index of the

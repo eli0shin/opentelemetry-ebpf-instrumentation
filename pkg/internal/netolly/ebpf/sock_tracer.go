@@ -88,7 +88,6 @@ func NewSockFlowFetcher(
 	sampling, cacheMaxSize int,
 	portGuessPolicy flowdef.PortGuessPolicy,
 	cfg *config.EBPFTracer,
-	podIPs PodIPsFunc,
 ) (*SockFlowFetcher, error) {
 	startTime := uint64(timing.MonoTimeNow())
 	tlog := tlog()
@@ -138,7 +137,7 @@ func NewSockFlowFetcher(
 		return nil, err
 	}
 
-	seeder, err := loadInitiatorSeeder(spec.Copy(), sharedMaps, &mu, &objects.NetSkMaps, podIPs)
+	seeder, err := loadInitiatorSeeder(spec.Copy(), sharedMaps, &mu, &objects.NetSkMaps)
 	if err != nil {
 		printVerifierErrorInfo(err)
 		tlog.Warn("can't load the socket iterators; connections open before the agent started keep an unknown initiator",
@@ -176,7 +175,7 @@ func (m *SockFlowFetcher) SeedInitiators(ctx context.Context) {
 	ticker := time.NewTicker(seedInterval)
 	defer ticker.Stop()
 
-	for m.seedInitiators(ctx) {
+	for m.seedInitiators() {
 		select {
 		case <-ctx.Done():
 			return
@@ -187,7 +186,7 @@ func (m *SockFlowFetcher) SeedInitiators(ctx context.Context) {
 
 // seedInitiators returns false once there is no seeder: it didn't load, or
 // the fetcher closed.
-func (m *SockFlowFetcher) seedInitiators(ctx context.Context) bool {
+func (m *SockFlowFetcher) seedInitiators() bool {
 	m.seederMu.Lock()
 	defer m.seederMu.Unlock()
 	if m.seeder == nil {
@@ -195,7 +194,7 @@ func (m *SockFlowFetcher) seedInitiators(ctx context.Context) bool {
 	}
 
 	start := time.Now()
-	if err := m.seeder.seed(ctx); err != nil {
+	if err := m.seeder.seed(); err != nil {
 		m.log.Warn("can't seed connection initiators", "error", err)
 		return true
 	}
