@@ -13,11 +13,13 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vishvananda/netlink"
 )
 
 const (
-	discoveryPort = 32761
-	receiveWait   = 2 * time.Second
+	discoveryPort          = 32761
+	broadcastDiscoveryPort = 9999
+	receiveWait            = 2 * time.Second
 )
 
 // The sequence of wyze-bridge-go and its cameras: the bridge sends from a port
@@ -145,6 +147,94 @@ func TestUDPSamePortFlowAfterAContactKeepsItsFirstPacketRule(t *testing.T) {
 	assert.Equal(t, uint8(InitiatorSrc), waitForFlow(t, fetcher, remotePeerEnd, localPeerEnd).Initiator)
 }
 
+// The sequence of a Kasa discovery round: the client broadcasts from a port
+// the kernel picked to the devices' discovery port, and each device answers
+// unicast from that port. The answer is its flow's first packet, yet the
+// client opened it.
+func TestUDPReplyToABroadcastIsDirectedFromTheBroadcaster(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		broadcast netip.Addr
+	}{
+		{name: "limited broadcast", broadcast: netip.MustParseAddr("255.255.255.255")},
+		// the broadcast address of the /24 newPeerNetNS joins the ends on
+		{name: "directed broadcast", broadcast: netip.MustParseAddr("10.99.0.255")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			startUDPFirstPacketRuleNow(t)
+			peerNS := newPeerNetNS(t)
+
+			client := listenUDP(t, netip.AddrPortFrom(testHostAddr, 0).String())
+			t.Cleanup(func() { client.Close() })
+			clientEnd := localEnd(client)
+
+			// only a socket bound to the wildcard address receives broadcasts
+			var device *net.UDPConn
+			inNetNS(t, peerNS, func() {
+				device = listenUDP(t, netip.AddrPortFrom(netip.IPv4Unspecified(), broadcastDiscoveryPort).String())
+			})
+			t.Cleanup(func() { device.Close() })
+			deviceEnd := netip.AddrPortFrom(testPeerAddr, broadcastDiscoveryPort)
+			broadcastEnd := netip.AddrPortFrom(tc.broadcast, broadcastDiscoveryPort)
+
+			fetcher := newTestSockFlowFetcher(t)
+
+			require.Equal(t, clientEnd, sendTo(t, client, broadcastEnd, device))
+			require.Equal(t, deviceEnd, sendTo(t, device, clientEnd, client))
+
+			flows := waitForFlows(t, fetcher, [][2]netip.AddrPort{
+				{clientEnd, broadcastEnd},
+				{deviceEnd, clientEnd},
+			})
+			assert.Equal(t, uint8(InitiatorSrc), flows[0].Initiator, "the client's broadcast")
+			assert.Equal(t, uint8(InitiatorDst), flows[1].Initiator, "the device's answer")
+		})
+	}
+}
+
+// A directed broadcast reaches only its subnet. A host outside it never got
+// the broadcast, so a flow it opens to the broadcaster's port is no answer, and
+// keeps the first packet's rule.
+func TestUDPFlowFromOutsideABroadcastsSubnetKeepsItsFirstPacketRule(t *testing.T) {
+	startUDPFirstPacketRuleNow(t)
+	peerNS := newPeerNetNS(t)
+
+	// 10.99.0.128/26, whose broadcast address is 10.99.0.191, leaves out
+	// testPeerAddr
+	subnetAddr := netip.MustParseAddr("10.99.0.129")
+	broadcastEnd := netip.AddrPortFrom(netip.MustParseAddr("10.99.0.191"), broadcastDiscoveryPort)
+	link, err := netlink.LinkByName(testVethHost)
+	require.NoError(t, err)
+	require.NoError(t, netlink.AddrAdd(link, &netlink.Addr{IPNet: &net.IPNet{
+		IP:   subnetAddr.AsSlice(),
+		Mask: net.CIDRMask(26, 32),
+	}}))
+
+	client := listenUDP(t, netip.AddrPortFrom(testHostAddr, 0).String())
+	t.Cleanup(func() { client.Close() })
+	clientEnd := localEnd(client)
+
+	var outsider *net.UDPConn
+	inNetNS(t, peerNS, func() {
+		outsider = listenUDP(t, netip.AddrPortFrom(testPeerAddr, broadcastDiscoveryPort).String())
+	})
+	t.Cleanup(func() { outsider.Close() })
+	outsiderEnd := localEnd(outsider)
+
+	fetcher := newTestSockFlowFetcher(t)
+
+	_, err = client.WriteToUDPAddrPort([]byte("ping"), broadcastEnd)
+	require.NoError(t, err)
+	sendAndReceive(t, outsider, client)
+
+	flows := waitForFlows(t, fetcher, [][2]netip.AddrPort{
+		{clientEnd, broadcastEnd},
+		{outsiderEnd, clientEnd},
+	})
+	assert.Equal(t, uint8(InitiatorSrc), flows[0].Initiator, "the client's broadcast")
+	assert.Equal(t, uint8(InitiatorSrc), flows[1].Initiator, "the outsider's flow")
+}
+
 // startUDPFirstPacketRuleNow makes the next fetcher take a UDP flow's
 // initiator from its first packet from the start, as a running agent does.
 func startUDPFirstPacketRuleNow(t *testing.T) {
@@ -165,12 +255,21 @@ func localEnd(conn *net.UDPConn) netip.AddrPort {
 func sendAndReceive(t *testing.T, from, to *net.UDPConn) {
 	t.Helper()
 
-	_, err := from.WriteToUDPAddrPort([]byte("ping"), localEnd(to))
+	require.Equal(t, localEnd(from), sendTo(t, from, localEnd(to), to))
+}
+
+// sendTo sends a datagram from one socket to dst, waits until receiver gets
+// it, and returns the end it came from.
+func sendTo(t *testing.T, from *net.UDPConn, dst netip.AddrPort, receiver *net.UDPConn) netip.AddrPort {
+	t.Helper()
+
+	_, err := from.WriteToUDPAddrPort([]byte("ping"), dst)
 	require.NoError(t, err)
 
-	require.NoError(t, to.SetReadDeadline(time.Now().Add(receiveWait)))
+	require.NoError(t, receiver.SetReadDeadline(time.Now().Add(receiveWait)))
 	buf := make([]byte, 4)
-	_, sender, err := to.ReadFromUDPAddrPort(buf)
+	_, sender, err := receiver.ReadFromUDPAddrPort(buf)
 	require.NoError(t, err)
-	require.Equal(t, localEnd(from), netip.AddrPortFrom(sender.Addr().Unmap(), sender.Port()))
+
+	return netip.AddrPortFrom(sender.Addr().Unmap(), sender.Port())
 }

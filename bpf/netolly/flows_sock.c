@@ -186,6 +186,23 @@ static __always_inline bool same_ip(const u8 *ip1, const u8 *ip2) {
     return true;
 }
 
+// Whether the frame's Ethernet destination is the broadcast address, as for
+// every IPv4 broadcast, limited or directed
+static __always_inline bool to_eth_broadcast(struct __sk_buff *skb) {
+    unsigned char dest[ETH_ALEN];
+    if (bpf_skb_load_bytes(skb, offsetof(struct ethhdr, h_dest), dest, sizeof(dest)) != 0) {
+        return false;
+    }
+
+    for (u8 i = 0; i < sizeof(dest); i++) {
+        if (dest[i] != 0xff) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // A socket filter returns how many bytes of the packet to queue on its socket.
 // Nothing reads the flow socket, so a queued packet would fill it until the
 // kernel drops every later packet.
@@ -208,6 +225,12 @@ int obi_socket__filter(struct __sk_buff *skb) {
     // ignore traffic that's not egress or ingress
     if (same_ip(id.src_ip.s6_addr, id.dst_ip.s6_addr)) {
         return k_queue_no_bytes;
+    }
+
+    // every broadcast is recorded, so that a reply is measured from the send
+    // it answers
+    if (tracks_udp_initiator(&id) && to_eth_broadcast(skb)) {
+        record_udp_broadcast(&id);
     }
 
     const u64 current_time = bpf_ktime_get_ns();
