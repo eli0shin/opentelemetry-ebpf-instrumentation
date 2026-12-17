@@ -243,7 +243,8 @@ static inline int flow_monitor(struct __sk_buff *skb) {
             new_flow.iface_direction = *direction;
         }
 
-        new_flow.initiator = get_connection_initiator(&id, flags);
+        new_flow.server_ends = udp_server_ends(&id);
+        new_flow.initiator = get_connection_initiator(&id, flags, new_flow.server_ends);
 
         // even if we know that the entry is new, another CPU might be concurrently inserting a flow
         // so we need to specify BPF_ANY

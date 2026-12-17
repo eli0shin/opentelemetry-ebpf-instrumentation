@@ -105,6 +105,8 @@ func getDefinitions(
 			attr.NetworkProtocol: false,
 			attr.IfaceDirection:  Default(ifaceDirEnabled),
 			attr.Iface:           Default(ifaceDirEnabled),
+			attr.SrcUDPServer:    false,
+			attr.DstUDPServer:    false,
 		},
 		extraGroupAttributes[GroupNet],
 	)

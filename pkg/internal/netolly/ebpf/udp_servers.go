@@ -4,26 +4,34 @@
 package ebpf // import "go.opentelemetry.io/obi/pkg/internal/netolly/ebpf"
 
 import (
-	"context"
+	"log/slog"
 	"net/netip"
 )
 
-// PodIPsFunc returns the IP addresses of the Kubernetes pod a process runs
-// in, or nil if it runs in none.
-type PodIPsFunc func(ctx context.Context, pid uint32) []netip.Addr
-
-// udpBindAddrs resolves the addresses of a UDP socket's bound local end.
+// udpBindAddrs resolves the addresses of UDP sockets' bound local ends, and
+// remembers the addresses of each network namespace it reads.
 type udpBindAddrs struct {
-	hostNetNS uint32
-	hostAddrs []netip.Addr
-	podIPs    func(pid uint32) []netip.Addr
+	log *slog.Logger
+	// netNSAddrs returns every address of the network namespace that process
+	// pid runs in.
+	netNSAddrs func(pid uint32) ([]netip.Addr, error)
+	// byNetNS holds the addresses of each network namespace read so far, by
+	// its inode number
+	byNetNS map[uint32][]netip.Addr
+}
+
+func newUDPBindAddrs(log *slog.Logger, netNSAddrs func(pid uint32) ([]netip.Addr, error)) *udpBindAddrs {
+	return &udpBindAddrs{
+		log:        log,
+		netNSAddrs: netNSAddrs,
+		byNetNS:    map[uint32][]netip.Addr{},
+	}
 }
 
 // udpServerKeys turns the UDP binds the iterators found, each keyed by its
 // local end and holding the tgid of a process that holds it, into udp_servers
-// keys. A bind to an address is kept as is. A wildcard bind is expanded to the
-// host's addresses in the host's network namespace and to the pod's addresses
-// in a pod's. Wildcard binds in other namespaces are dropped.
+// keys. A bind to an address is kept as is. A wildcard bind is expanded to
+// every address of its network namespace.
 func (r *udpBindAddrs) udpServerKeys(binds map[NetSkListenerKey]uint32) map[NetSkUdpServerKeyT]struct{} {
 	keys := map[NetSkUdpServerKeyT]struct{}{}
 
@@ -37,20 +45,47 @@ func (r *udpBindAddrs) udpServerKeys(binds map[NetSkListenerKey]uint32) map[NetS
 }
 
 func (r *udpBindAddrs) addrs(bind NetSkListenerKey, pid uint32) []netip.Addr {
+	netNSAddrs := r.netNS(bind.Netns, pid)
+
 	addr := netip.AddrFrom16(bind.Addr.In6U.U6Addr8)
 	if !addr.IsUnspecified() {
 		return []netip.Addr{addr}
 	}
 
-	if bind.Netns == r.hostNetNS {
-		return r.hostAddrs
+	return netNSAddrs
+}
+
+// netNS returns the addresses of network namespace netns, read through
+// process pid on first use.
+func (r *udpBindAddrs) netNS(netns, pid uint32) []netip.Addr {
+	if addrs, ok := r.byNetNS[netns]; ok {
+		return addrs
 	}
 
-	if r.podIPs == nil {
+	addrs, err := r.netNSAddrs(pid)
+	if err != nil {
+		// the process may have exited since the walk; another one in the
+		// namespace may still be read
+		r.log.Debug("can't read a network namespace's addresses",
+			"netns", netns, "pid", pid, "error", err)
 		return nil
 	}
+	r.byNetNS[netns] = addrs
 
-	return r.podIPs(pid)
+	return addrs
+}
+
+// localAddrs returns local_addrs keys: every address of the network
+// namespaces read so far.
+func (r *udpBindAddrs) localAddrs() map[[16]byte]struct{} {
+	keys := map[[16]byte]struct{}{}
+	for _, addrs := range r.byNetNS {
+		for _, addr := range addrs {
+			keys[addr.As16()] = struct{}{}
+		}
+	}
+
+	return keys
 }
 
 // udpServerKey encodes the address as flow_id does, IPv4 addresses IPv4-mapped.

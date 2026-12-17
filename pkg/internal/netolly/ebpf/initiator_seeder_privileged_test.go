@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"runtime"
 	"testing"
 	"time"
@@ -35,6 +36,8 @@ const (
 var (
 	testHostAddr = netip.MustParseAddr("10.99.0.1")
 	testPeerAddr = netip.MustParseAddr("10.99.0.2")
+	// a second address in the peer's namespace, as a macvlan leg gives a pod
+	testPeerSecondaryAddr = netip.MustParseAddr("10.99.0.3")
 )
 
 // The server listens above its client's port, where the ordinal port guess
@@ -105,7 +108,7 @@ func testSeedTCP(t *testing.T, server netip.AddrPort, network, bind string, mult
 	assert.Equal(t, uint8(0), waitForFlow(t, fetcher, client, server).Initiator,
 		"without seeding, a connection whose SYN wasn't seen has no initiator")
 
-	fetcher.seedInitiators(t.Context())
+	fetcher.seedInitiators()
 
 	exchangeTCP(t, clientConn, serverConn)
 	flows := waitForFlows(t, fetcher, [][2]netip.AddrPort{{client, server}, {server, client}})
@@ -154,12 +157,147 @@ func TestSeedInitiatorsDirectsUDPToABoundServer(t *testing.T) {
 	assert.Equal(t, uint8(0), waitForFlow(t, fetcher, client, server).Initiator,
 		"a UDP flow seen right after startup was already running")
 
-	fetcher.seedInitiators(t.Context())
+	fetcher.seedInitiators()
 
 	exchangeUDP(t, clientConn, serverConn)
 	flows := waitForFlows(t, fetcher, [][2]netip.AddrPort{{client, server}, {server, client}})
 	assert.Equal(t, uint8(InitiatorSrc), flows[0].Initiator, "request flow")
 	assert.Equal(t, uint8(InitiatorDst), flows[1].Initiator, "response flow")
+}
+
+// A wildcard bind in a container serves every address of its network
+// namespace, such as a macvlan leg's, not only its Kubernetes address.
+func TestSeedInitiatorsDirectsUDPToAWildcardBindOnASecondaryAddress(t *testing.T) {
+	peerNS := newPeerNetNS(t)
+	inNetNS(t, peerNS, func() {
+		addAddr(t, testVethPeer, testPeerSecondaryAddr)
+	})
+
+	client := netip.AddrPortFrom(testHostAddr, 40004)
+	server := netip.AddrPortFrom(testPeerSecondaryAddr, 5540)
+
+	inNetNS(t, peerNS, func() {
+		holdInChild(t, listenUDP(t, "0.0.0.0:5540"))
+	})
+
+	clientConn, err := net.DialUDP("udp4", net.UDPAddrFromAddrPort(client), net.UDPAddrFromAddrPort(server))
+	require.NoError(t, err)
+	t.Cleanup(func() { clientConn.Close() })
+
+	fetcher := newTestSockFlowFetcher(t)
+	fetcher.seedInitiators()
+
+	sendUDP(t, clientConn)
+	flow := waitForFlow(t, fetcher, client, server)
+	assert.Equal(t, uint8(InitiatorSrc), flow.Initiator)
+	assert.Equal(t, uint8(ServerEndDst), flow.ServerEnds)
+}
+
+// An unconnected socket on a port the kernel picked is a client, not a server.
+func TestSeedInitiatorsTakesAKernelPickedPortForAClient(t *testing.T) {
+	peerNS := newPeerNetNS(t)
+
+	server := netip.AddrPortFrom(testPeerAddr, 5540)
+	inNetNS(t, peerNS, func() {
+		holdInChild(t, listenUDP(t, "0.0.0.0:5540"))
+	})
+
+	// bind() to port 0 lets the kernel pick the port
+	clientConn := listenUDP(t, netip.AddrPortFrom(testHostAddr, 0).String())
+	t.Cleanup(func() { clientConn.Close() })
+	client := clientConn.LocalAddr().(*net.UDPAddr).AddrPort()
+
+	fetcher := newTestSockFlowFetcher(t)
+	fetcher.seedInitiators()
+
+	_, err := clientConn.WriteToUDPAddrPort([]byte("ping"), server)
+	require.NoError(t, err)
+	flow := waitForFlow(t, fetcher, client, server)
+	assert.Equal(t, uint8(InitiatorSrc), flow.Initiator)
+	assert.Equal(t, uint8(ServerEndDst), flow.ServerEnds)
+}
+
+// Peers such as corosync, mDNS or NTP send from and to the port they serve.
+// A remote end on the local server's port may serve it too, so neither end
+// initiated the flow. A local end on that port that isn't bound to it is a
+// client.
+func TestSeedInitiatorsLeavesSamePortPeersUndirected(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		peerLocal bool
+		initiator uint8
+	}{
+		{name: "remote peer", initiator: 0},
+		{name: "local client", peerLocal: true, initiator: InitiatorSrc},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peerNS := newPeerNetNS(t)
+
+			local := netip.AddrPortFrom(testHostAddr, 5405)
+			peer := netip.AddrPortFrom(testPeerAddr, 5405)
+
+			serverConn := listenUDP(t, "0.0.0.0:5405")
+			t.Cleanup(func() { serverConn.Close() })
+
+			// a connected socket isn't a server, so the peer's namespace
+			// has no bind and its addresses aren't read, as another host's
+			var peerConn *net.UDPConn
+			inNetNS(t, peerNS, func() {
+				var err error
+				peerConn, err = net.DialUDP("udp4", net.UDPAddrFromAddrPort(peer), net.UDPAddrFromAddrPort(local))
+				require.NoError(t, err)
+
+				if tc.peerLocal {
+					holdInChild(t, listenUDP(t, "0.0.0.0:5406"))
+				}
+			})
+			t.Cleanup(func() { peerConn.Close() })
+
+			fetcher := newTestSockFlowFetcher(t)
+			fetcher.seedInitiators()
+
+			sendUDP(t, peerConn)
+			flow := waitForFlow(t, fetcher, peer, local)
+			assert.Equal(t, tc.initiator, flow.Initiator)
+			assert.Equal(t, uint8(ServerEndDst), flow.ServerEnds)
+		})
+	}
+}
+
+func listenUDP(t *testing.T, addr string) *net.UDPConn {
+	t.Helper()
+
+	conn, err := net.ListenPacket("udp4", addr)
+	require.NoError(t, err)
+
+	return conn.(*net.UDPConn)
+}
+
+// holdInChild hands conn's socket to a child process started on this thread,
+// so in its network namespace, and closes conn. The child alone holds the
+// socket, as a process in a container does.
+func holdInChild(t *testing.T, conn *net.UDPConn) {
+	t.Helper()
+
+	file, err := conn.File()
+	require.NoError(t, err)
+	defer file.Close()
+	require.NoError(t, conn.Close())
+
+	child := exec.Command("sleep", "300")
+	child.ExtraFiles = []*os.File{file}
+	require.NoError(t, child.Start())
+	t.Cleanup(func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	})
+}
+
+func sendUDP(t *testing.T, conn *net.UDPConn) {
+	t.Helper()
+
+	_, err := conn.Write([]byte("ping"))
+	require.NoError(t, err)
 }
 
 func TestSeedInitiatorsWhileTheFetcherCloses(t *testing.T) {
@@ -173,7 +311,7 @@ func TestSeedInitiatorsWhileTheFetcherCloses(t *testing.T) {
 	}()
 
 	require.NoError(t, fetcher.Close())
-	fetcher.seedInitiators(ctx)
+	fetcher.seedInitiators()
 
 	cancel()
 	<-done
@@ -184,7 +322,7 @@ func newTestSockFlowFetcher(t *testing.T) *SockFlowFetcher {
 	require.Equal(t, 0, os.Geteuid(), "privileged eBPF test must run as root")
 	require.NoError(t, rlimit.RemoveMemlock())
 
-	fetcher, err := NewSockFlowFetcher(0, testCacheMax, flowdef.PortGuessDisable, &config.EBPFTracer{}, nil)
+	fetcher, err := NewSockFlowFetcher(0, testCacheMax, flowdef.PortGuessDisable, &config.EBPFTracer{})
 	require.NoError(t, err)
 	t.Cleanup(func() { fetcher.Close() })
 	require.NotNil(t, fetcher.seeder, "the socket iterators must load")
@@ -262,13 +400,22 @@ func inNetNS(t *testing.T, nsFd int, fn func()) {
 func linkUp(t *testing.T, name string, addr netip.Addr) {
 	t.Helper()
 
+	addAddr(t, name, addr)
+
+	link, err := netlink.LinkByName(name)
+	require.NoError(t, err)
+	require.NoError(t, netlink.LinkSetUp(link))
+}
+
+func addAddr(t *testing.T, name string, addr netip.Addr) {
+	t.Helper()
+
 	link, err := netlink.LinkByName(name)
 	require.NoError(t, err)
 	require.NoError(t, netlink.AddrAdd(link, &netlink.Addr{IPNet: &net.IPNet{
 		IP:   addr.AsSlice(),
 		Mask: net.CIDRMask(24, 32),
 	}}))
-	require.NoError(t, netlink.LinkSetUp(link))
 }
 
 // dupConn makes fd another descriptor of conn's socket.

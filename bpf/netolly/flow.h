@@ -57,8 +57,11 @@ typedef struct flow_metrics_t {
     // 0 otherwise
     // https://chromium.googlesource.com/chromiumos/docs/+/master/constants/errnos.md
     u8 errno;
+    // which ends of a UDP flow are servers on this host: SERVER_END_SRC and
+    // SERVER_END_DST bits
+    u8 server_ends;
 
-    u8 _pad[7];
+    u8 _pad[6];
 } flow_metrics;
 
 // Attributes that uniquely identify a flow

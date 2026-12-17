@@ -286,7 +286,8 @@ int obi_socket__filter(struct __sk_buff *skb) {
             new_flow.iface_direction = *direction;
         }
 
-        new_flow.initiator = get_connection_initiator(&id, flags);
+        new_flow.server_ends = udp_server_ends(&id);
+        new_flow.initiator = get_connection_initiator(&id, flags, new_flow.server_ends);
 
         // even if we know that the entry is new, another CPU might be concurrently inserting a flow
         // so we need to specify BPF_ANY
@@ -331,8 +332,12 @@ cleanup:
     return k_queue_no_bytes;
 }
 
-// Key: the local end of an unconnected UDP socket bound to a port, with a
-// wildcard address as all zeros. User space expands these into udp_servers.
+// From include/net/sock.h: sk_userlocks bit set when bind() chose the port
+enum { k_sock_bindport_lock = 8 };
+
+// Key: the local end of an unconnected UDP socket bound to a port it chose,
+// with a wildcard address as all zeros. User space expands these into
+// udp_servers.
 // Value: the tgid of a process holding the socket.
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -362,9 +367,17 @@ static __always_inline struct sock *inet_sock_from_file(struct file *file) {
     return sk;
 }
 
-static __always_inline void record_udp_bind(const struct sock_common *skc, const u32 tgid) {
+static __always_inline void record_udp_bind(const struct sock *sk, const u32 tgid) {
+    const struct sock_common *skc = &sk->__sk_common;
+
     // a connected UDP socket is a client
     if (BPF_CORE_READ(skc, skc_state) == TCP_ESTABLISHED) {
+        return;
+    }
+
+    // a socket on a port the kernel picked, as sending from an unbound socket
+    // does, is a client
+    if (!(BPF_CORE_READ_BITFIELD_PROBED(sk, sk_userlocks) & k_sock_bindport_lock)) {
         return;
     }
 
@@ -428,7 +441,7 @@ int obi_iter_task_file_listeners(struct bpf_iter__task_file *ctx) {
     if (listener_protocol_is_tcp(protocol)) {
         listeners_record(skc);
     } else if (protocol == IPPROTO_UDP) {
-        record_udp_bind(skc, BPF_CORE_READ(task, tgid));
+        record_udp_bind(sk, BPF_CORE_READ(task, tgid));
     }
 
     return 0;

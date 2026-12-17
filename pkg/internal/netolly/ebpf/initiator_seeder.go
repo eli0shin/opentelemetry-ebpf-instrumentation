@@ -6,13 +6,10 @@
 package ebpf // import "go.opentelemetry.io/obi/pkg/internal/netolly/ebpf"
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
-	"net/netip"
 	"os"
 	"sync"
 	"syscall"
@@ -57,9 +54,9 @@ type initiatorSeeder struct {
 	listeners  *ebpf.Map
 	udpBinds   *ebpf.Map
 	udpServers *ebpf.Map
+	localAddrs *ebpf.Map
 
-	hostNetNS uint32
-	podIPs    PodIPsFunc
+	ownNetNS uint32
 }
 
 // loadInitiatorSeeder loads the seeding iterators of spec. They share the
@@ -70,9 +67,8 @@ func loadInitiatorSeeder(
 	sharedMaps map[string]*ebpf.Map,
 	mu *sync.Mutex,
 	maps *NetSkMaps,
-	podIPs PodIPsFunc,
 ) (*initiatorSeeder, error) {
-	hostNetNS, err := ownNetNS()
+	netNS, err := ownNetNS()
 	if err != nil {
 		return nil, err
 	}
@@ -82,8 +78,8 @@ func loadInitiatorSeeder(
 		listeners:  maps.Listeners,
 		udpBinds:   maps.UdpBinds,
 		udpServers: maps.UdpServers,
-		hostNetNS:  hostNetNS,
-		podIPs:     podIPs,
+		localAddrs: maps.LocalAddrs,
+		ownNetNS:   netNS,
 	}
 
 	if err := convenience.LoadSpec(spec, &s.programs, nil, sharedMaps, mu, "", nil); err != nil {
@@ -128,8 +124,8 @@ func (s *initiatorSeeder) Close() error {
 
 // seed walks every socket once: it records listeners and UDP binds, seeds
 // conn_initiators for every established TCP connection, then rewrites
-// udp_servers.
-func (s *initiatorSeeder) seed(ctx context.Context) error {
+// udp_servers and local_addrs.
+func (s *initiatorSeeder) seed() error {
 	if err := errors.Join(clearMap(s.listeners), clearMap(s.udpBinds)); err != nil {
 		return fmt.Errorf("clearing the previous walk: %w", err)
 	}
@@ -140,7 +136,7 @@ func (s *initiatorSeeder) seed(ctx context.Context) error {
 		}
 	}
 
-	return s.syncUDPServers(ctx)
+	return s.syncUDPServers()
 }
 
 func runIter(it *link.Iter) error {
@@ -157,7 +153,7 @@ func runIter(it *link.Iter) error {
 	return nil
 }
 
-func (s *initiatorSeeder) syncUDPServers(ctx context.Context) error {
+func (s *initiatorSeeder) syncUDPServers() error {
 	binds := map[NetSkListenerKey]uint32{}
 	var bind NetSkListenerKey
 	var pid uint32
@@ -169,42 +165,30 @@ func (s *initiatorSeeder) syncUDPServers(ctx context.Context) error {
 		return fmt.Errorf("reading UDP binds: %w", err)
 	}
 
-	resolver := udpBindAddrs{
-		hostNetNS: s.hostNetNS,
-		hostAddrs: s.hostAddrs(),
+	// The iterators record the kernel's tgid, which names the process in
+	// /proc as long as the agent runs in the host's PID namespace, as it must
+	// to walk other processes' sockets.
+	resolver := newUDPBindAddrs(s.log, procNetNSAddrs)
+	// the agent's own namespace holds the addresses its socket filter sees
+	resolver.netNS(s.ownNetNS, uint32(os.Getpid()))
+
+	servers := resolver.udpServerKeys(binds)
+	if err := replaceMapKeys(s.udpServers, servers); err != nil {
+		return fmt.Errorf("writing UDP servers: %w", err)
 	}
-	if s.podIPs != nil {
-		resolver.podIPs = func(pid uint32) []netip.Addr { return s.podIPs(ctx, pid) }
+	if err := replaceMapKeys(s.localAddrs, resolver.localAddrs()); err != nil {
+		return fmt.Errorf("writing local addresses: %w", err)
 	}
 
-	return s.replaceUDPServers(resolver.udpServerKeys(binds))
+	return nil
 }
 
-func (s *initiatorSeeder) hostAddrs() []netip.Addr {
-	ifaceAddrs, err := net.InterfaceAddrs()
-	if err != nil {
-		s.log.Warn("can't read the host's addresses; wildcard UDP binds in the host namespace are skipped",
-			"error", err)
-		return nil
-	}
-
-	addrs := make([]netip.Addr, 0, len(ifaceAddrs))
-	for _, ifaceAddr := range ifaceAddrs {
-		prefix, err := netip.ParsePrefix(ifaceAddr.String())
-		if err != nil {
-			continue
-		}
-		addrs = append(addrs, prefix.Addr())
-	}
-
-	return addrs
-}
-
-func (s *initiatorSeeder) replaceUDPServers(want map[NetSkUdpServerKeyT]struct{}) error {
-	var stale []NetSkUdpServerKeyT
-	var key NetSkUdpServerKeyT
+// replaceMapKeys makes want the keys of m, a map whose values are unused.
+func replaceMapKeys[K comparable](m *ebpf.Map, want map[K]struct{}) error {
+	var stale []K
+	var key K
 	var unused uint8
-	entries := s.udpServers.Iterate()
+	entries := m.Iterate()
 	for entries.Next(&key, &unused) {
 		if _, ok := want[key]; ok {
 			delete(want, key)
@@ -213,23 +197,20 @@ func (s *initiatorSeeder) replaceUDPServers(want map[NetSkUdpServerKeyT]struct{}
 		stale = append(stale, key)
 	}
 	if err := entries.Err(); err != nil {
-		return fmt.Errorf("reading UDP servers: %w", err)
+		return err
 	}
 
 	var errs []error
 	for _, key := range stale {
-		if err := s.udpServers.Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		if err := m.Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 			errs = append(errs, err)
 		}
 	}
 	for key := range want {
-		errs = append(errs, s.udpServers.Put(key, uint8(1)))
-	}
-	if err := errors.Join(errs...); err != nil {
-		return fmt.Errorf("writing UDP servers: %w", err)
+		errs = append(errs, m.Put(key, uint8(1)))
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 func clearMap(m *ebpf.Map) error {

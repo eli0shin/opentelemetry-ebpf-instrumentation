@@ -99,6 +99,8 @@ type Flows struct {
 	// processing nodes to be wired in the buildPipeline method
 	mapTracer *flow.MapTracer
 	rbTracer  *flow.RingBufTracer
+	// readNAT reads conntrack, to give NAT'd flows their connections' true ends
+	readNAT flow.ReadNATFunc
 
 	// elements used to decorate flows with extra information
 	interfaceNamer flow.InterfaceNamer
@@ -143,7 +145,7 @@ func FlowsAgent(ctxInfo *global.ContextInfo, cfg *obi.Config) (*Flows, error) {
 
 	alog.Debug("agent IP: " + agentIP.String())
 
-	fetcher, err := newFetcher(ctxInfo, cfg, alog, ifaceManager)
+	fetcher, err := newFetcher(cfg, alog, ifaceManager)
 	if err != nil {
 		return nil, err
 	}
@@ -151,18 +153,12 @@ func FlowsAgent(ctxInfo *global.ContextInfo, cfg *obi.Config) (*Flows, error) {
 	return flowsAgent(ctxInfo, cfg, fetcher, agentIP, ifaceManager)
 }
 
-func newFetcher(
-	ctxInfo *global.ContextInfo,
-	cfg *obi.Config,
-	alog *slog.Logger,
-	ifaceManager *tcmanager.InterfaceManager,
-) (ebpfFlowFetcher, error) {
+func newFetcher(cfg *obi.Config, alog *slog.Logger, ifaceManager *tcmanager.InterfaceManager) (ebpfFlowFetcher, error) {
 	switch cfg.NetworkFlows.Source {
 	case obi.EbpfSourceSock:
 		alog.Info("using socket filter for collecting network events")
 
-		return ebpf.NewSockFlowFetcher(cfg.NetworkFlows.Sampling, cfg.NetworkFlows.CacheMaxFlows, cfg.NetworkFlows.GuessPorts, &cfg.EBPF,
-			podIPsFromInformer(ctxInfo.K8sInformer))
+		return ebpf.NewSockFlowFetcher(cfg.NetworkFlows.Sampling, cfg.NetworkFlows.CacheMaxFlows, cfg.NetworkFlows.GuessPorts, &cfg.EBPF)
 	case obi.EbpfSourceTC:
 		alog.Info("using kernel Traffic Control for collecting network events")
 		ingress, egress := flowDirections(&cfg.NetworkFlows)
@@ -227,6 +223,7 @@ func flowsAgent(
 		cfg:            cfg,
 		mapTracer:      mapTracer,
 		rbTracer:       rbTracer,
+		readNAT:        flow.ReadConntrackNAT,
 		agentIP:        agentIP,
 		interfaceNamer: interfaceNamer,
 	}, nil
