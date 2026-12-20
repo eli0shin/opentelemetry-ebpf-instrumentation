@@ -19,6 +19,8 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/google/uuid"
+
+	"go.opentelemetry.io/obi/pkg/ebpf/timing"
 )
 
 const (
@@ -29,8 +31,13 @@ const (
 	// layout changes still reads the file an older build wrote. A change to
 	// the file's layout needs a new version. Version 2 also discards the
 	// files of builds that kept closed connections, which would otherwise
-	// fill the map again on every restart.
-	initiatorsFileVersion uint32 = 2
+	// fill the map again on every restart. Version 3 adds when each entry was
+	// last seen, and whether it expires when idle.
+	initiatorsFileVersion uint32 = 3
+
+	// initiatorsFileVersionWithoutLastSeen is the previous version, which
+	// this one still restores
+	initiatorsFileVersionWithoutLastSeen uint32 = 2
 
 	// initiatorsSaveInterval is how often a running agent saves the
 	// initiators, for when it stops without closing
@@ -66,15 +73,57 @@ type initiatorRecord struct {
 	LowPort   uint16
 	HighPort  uint16
 	Initiator uint8
+	// LastSeenNs is monotonic, which the next agent can compare with its own
+	// clock as it only restores a file of its boot
+	LastSeenNs      uint64
+	ExpiresWhenIdle uint8
 }
 
-func recordOf(key *NetSkConnInitiatorKeyT, initiator uint8) initiatorRecord {
+// initiatorRecordWithoutLastSeen is an entry in a file of
+// initiatorsFileVersionWithoutLastSeen
+type initiatorRecordWithoutLastSeen struct {
+	LowIP     [16]byte
+	HighIP    [16]byte
+	LowPort   uint16
+	HighPort  uint16
+	Initiator uint8
+}
+
+// seenAt returns r as an entry seen at nowNs that expires when idle. Its
+// file doesn't say how long ago it was seen, nor whether it is a UDP flow's,
+// so it counts as a UDP flow seen at restore: the flow keeps its entry with
+// its next packet, and an ended one leaves after the idle window. A TCP
+// connection's next packet within the window stops its entry expiring
+// (lookup_conn_initiator); one with no packet by then loses its entry.
+func (r *initiatorRecordWithoutLastSeen) seenAt(nowNs uint64) initiatorRecord {
 	return initiatorRecord{
-		LowIP:     key.LowIp.In6U.U6Addr8,
-		HighIP:    key.HighIp.In6U.U6Addr8,
-		LowPort:   key.LowIpPort,
-		HighPort:  key.HighIpPort,
-		Initiator: initiator,
+		LowIP:           r.LowIP,
+		HighIP:          r.HighIP,
+		LowPort:         r.LowPort,
+		HighPort:        r.HighPort,
+		Initiator:       r.Initiator,
+		LastSeenNs:      nowNs,
+		ExpiresWhenIdle: 1,
+	}
+}
+
+func recordOf(key *NetSkConnInitiatorKeyT, initiator *NetSkConnInitiatorT) initiatorRecord {
+	return initiatorRecord{
+		LowIP:           key.LowIp.In6U.U6Addr8,
+		HighIP:          key.HighIp.In6U.U6Addr8,
+		LowPort:         key.LowIpPort,
+		HighPort:        key.HighIpPort,
+		Initiator:       initiator.Index,
+		LastSeenNs:      initiator.LastSeenNs,
+		ExpiresWhenIdle: initiator.ExpiresWhenIdle,
+	}
+}
+
+func (r *initiatorRecord) value() NetSkConnInitiatorT {
+	return NetSkConnInitiatorT{
+		LastSeenNs:      r.LastSeenNs,
+		Index:           r.Initiator,
+		ExpiresWhenIdle: r.ExpiresWhenIdle,
 	}
 }
 
@@ -92,16 +141,18 @@ func (r *initiatorRecord) key() NetSkConnInitiatorKeyT {
 // the next agent, of this build or another, still directs the connections
 // this one saw open: their handshake or first packet has passed by then.
 // Entries go back into the map as they were, so they still expire with
-// their connection's FIN or RST, or by LRU eviction.
+// their connection's FIN or RST, their UDP flow going udpFlowIdle without
+// packets, or by LRU eviction.
 type initiatorStore struct {
-	log    *slog.Logger
-	path   string
-	bootID uuid.UUID
+	log         *slog.Logger
+	path        string
+	bootID      uuid.UUID
+	udpFlowIdle time.Duration
 }
 
 // newInitiatorStore returns a store in stateDir, or nil when stateDir is
-// empty.
-func newInitiatorStore(stateDir string) (*initiatorStore, error) {
+// empty. udpFlowIdle is the filter's udp_flow_idle_ns.
+func newInitiatorStore(stateDir string, udpFlowIdle time.Duration) (*initiatorStore, error) {
 	if stateDir == "" {
 		return nil, nil
 	}
@@ -112,9 +163,10 @@ func newInitiatorStore(stateDir string) (*initiatorStore, error) {
 	}
 
 	return &initiatorStore{
-		log:    tlog().With("component", "netolly.InitiatorStore"),
-		path:   filepath.Join(stateDir, initiatorsFileName),
-		bootID: bootID,
+		log:         tlog().With("component", "netolly.InitiatorStore"),
+		path:        filepath.Join(stateDir, initiatorsFileName),
+		bootID:      bootID,
+		udpFlowIdle: udpFlowIdle,
 	}, nil
 }
 
@@ -150,7 +202,8 @@ func (s *initiatorStore) restore(m *ebpf.Map) error {
 	if err := binary.Read(rd, binary.LittleEndian, &header); err != nil {
 		return fmt.Errorf("reading the connection initiators file %s: %w", s.path, err)
 	}
-	if header.Magic != initiatorsFileMagic || header.Version != initiatorsFileVersion {
+	if header.Magic != initiatorsFileMagic ||
+		(header.Version != initiatorsFileVersion && header.Version != initiatorsFileVersionWithoutLastSeen) {
 		return fmt.Errorf("the connection initiators file %s has an unknown format, version %d",
 			s.path, header.Version)
 	}
@@ -159,7 +212,7 @@ func (s *initiatorStore) restore(m *ebpf.Map) error {
 		return nil
 	}
 
-	restored, err := restoreRecords(rd, header.Count, m)
+	restored, err := s.restoreRecords(rd, &header, m)
 	if err != nil {
 		return fmt.Errorf("restoring from the connection initiators file %s: %w", s.path, err)
 	}
@@ -169,25 +222,26 @@ func (s *initiatorStore) restore(m *ebpf.Map) error {
 	return nil
 }
 
-func restoreRecords(rd io.Reader, count uint32, m *ebpf.Map) (int, error) {
+func (s *initiatorStore) restoreRecords(rd io.Reader, header *initiatorsFileHeader, m *ebpf.Map) (int, error) {
+	nowNs := uint64(timing.MonoTimeNow())
 	restored := 0
-	for range count {
-		var record initiatorRecord
-		if err := binary.Read(rd, binary.LittleEndian, &record); err != nil {
+	for range header.Count {
+		record, err := readRecord(rd, header.Version, nowNs)
+		if err != nil {
 			return restored, err
 		}
 		if record.Initiator > initiatorHigh {
 			return restored, fmt.Errorf("unknown initiator %d", record.Initiator)
 		}
-		// Agents of this file version before udp_startup_flows saved UDP flows
-		// first seen in their startup window as unknown, which would leave a
-		// later flow between the same ends unknown. Those still running are
-		// first seen again in this agent's.
-		if record.Initiator == initiatorUnknown {
+		// Agents of version 2 before udp_startup_flows saved UDP flows first
+		// seen in their startup window as unknown, which would leave a later
+		// flow between the same ends unknown. Those still running are first
+		// seen again in this agent's.
+		if record.Initiator == initiatorUnknown || s.idle(&record, nowNs) {
 			continue
 		}
 
-		err := m.Update(record.key(), record.Initiator, ebpf.UpdateNoExist)
+		err = m.Update(record.key(), record.value(), ebpf.UpdateNoExist)
 		if errors.Is(err, ebpf.ErrKeyExist) {
 			continue
 		}
@@ -200,6 +254,27 @@ func restoreRecords(rd io.Reader, count uint32, m *ebpf.Map) (int, error) {
 	return restored, nil
 }
 
+// readRecord reads an entry from a file of version, as an entry of this
+// version that one without a last-seen time had at nowNs.
+func readRecord(rd io.Reader, version uint32, nowNs uint64) (initiatorRecord, error) {
+	if version == initiatorsFileVersionWithoutLastSeen {
+		var record initiatorRecordWithoutLastSeen
+		err := binary.Read(rd, binary.LittleEndian, &record)
+		return record.seenAt(nowNs), err
+	}
+
+	var record initiatorRecord
+	err := binary.Read(rd, binary.LittleEndian, &record)
+	return record, err
+}
+
+// idle returns whether record is a UDP flow's that went s.udpFlowIdle
+// without packets by nowNs, and so has ended, as lookup_conn_initiator
+// decides. An entry seen after nowNs isn't idle.
+func (s *initiatorStore) idle(record *initiatorRecord, nowNs uint64) bool {
+	return record.ExpiresWhenIdle != 0 && nowNs >= record.LastSeenNs+uint64(s.udpFlowIdle)
+}
+
 // save replaces the file with records, which readRecords read.
 func (s *initiatorStore) save(records []initiatorRecord) error {
 	if err := s.write(records); err != nil {
@@ -209,20 +284,64 @@ func (s *initiatorStore) save(records []initiatorRecord) error {
 	return nil
 }
 
-func readRecords(m *ebpf.Map) ([]initiatorRecord, error) {
+// readRecords returns the entries of m, and removes from m the idle ones,
+// whose flows have ended. A UDP flow no packet looks up again would
+// otherwise keep its entry until LRU eviction, which takes live ones too.
+func (s *initiatorStore) readRecords(m *ebpf.Map) ([]initiatorRecord, error) {
+	nowNs := uint64(timing.MonoTimeNow())
+
 	var records []initiatorRecord
+	var idleKeys []NetSkConnInitiatorKeyT
 	var key NetSkConnInitiatorKeyT
-	var initiator uint8
+	var initiator NetSkConnInitiatorT
 	entries := m.Iterate()
 	for entries.Next(&key, &initiator) {
-		records = append(records, recordOf(&key, initiator))
+		record := recordOf(&key, &initiator)
+		if s.idle(&record, nowNs) {
+			idleKeys = append(idleKeys, key)
+			continue
+		}
+		records = append(records, record)
 	}
-
 	if err := entries.Err(); err != nil {
 		return nil, fmt.Errorf("reading connection initiators: %w", err)
 	}
 
+	// deleting while iterating would restart the iteration
+	if err := s.removeIdle(m, idleKeys, nowNs); err != nil {
+		return nil, fmt.Errorf("removing idle connection initiators: %w", err)
+	}
+
 	return records, nil
+}
+
+// removeIdle removes from m the entries of keys that are still idle at nowNs.
+// A packet may have replaced one since it was read, after its flow had
+// ended: the new flow's entry must stay, or its reply would be taken for its
+// first packet.
+func (s *initiatorStore) removeIdle(m *ebpf.Map, keys []NetSkConnInitiatorKeyT, nowNs uint64) error {
+	for i := range keys {
+		var initiator NetSkConnInitiatorT
+		err := m.Lookup(&keys[i], &initiator)
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+
+		record := recordOf(&keys[i], &initiator)
+		if !s.idle(&record, nowNs) {
+			continue
+		}
+
+		err = m.Delete(&keys[i])
+		if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // write replaces the file in one rename, so that an agent stopped while

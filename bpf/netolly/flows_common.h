@@ -96,12 +96,25 @@ typedef struct conn_initiator_key_t {
 // seed, rather than for the flows of one aggregation period
 enum { k_max_conn_initiators = 1 << 16 };
 
+// A conn_initiators entry
+typedef struct conn_initiator_t {
+    // when a packet of the connection last looked the entry up
+    u64 last_seen_ns;
+    // INITIATOR_LOW or INITIATOR_HIGH
+    u8 index;
+    // whether the entry leaves once it goes udp_flow_idle_ns without packets.
+    // A UDP flow's does, as UDP has no close. A TCP connection's leaves with
+    // its FIN or RST.
+    u8 expires_when_idle;
+    u8 _pad[6];
+} conn_initiator;
+
 // Key: the flow identifier.
-// Value: the connection initiator index (INITIATOR_LOW, INITIATOR_HIGH).
+// Value: the connection's initiator.
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __type(key, conn_initiator_key);
-    __type(value, u8);
+    __type(value, conn_initiator);
     __uint(max_entries, k_max_conn_initiators);
     __uint(pinning, OBI_PIN_INTERNAL);
 } conn_initiators SEC(".maps");
@@ -241,9 +254,8 @@ volatile const u8 port_guessing = PORT_GUESSING_NONE;
 // started. Zero leaves UDP flows without an initiator.
 volatile const u64 udp_first_packet_after_ns = 0;
 
-// How long a UDP flow first seen before udp_first_packet_after_ns must go
-// without packets to have ended, so that the next packet between its ends
-// opens a new flow
+// How long a UDP flow must go without packets to have ended, so that the next
+// packet between its ends opens a new flow
 volatile const u64 udp_flow_idle_ns = 0;
 
 // we can safely assume that the passed address is IPv6 as long as we encode IPv4
@@ -506,6 +518,47 @@ static __always_inline u8 handshake_initiator(const u16 flags, const u8 low_is_s
     return INITIATOR_UNKNOWN;
 }
 
+// Records index as the initiator of the connection of key, named now by a
+// packet of transport_protocol. update_flags are bpf_map_update_elem's.
+static __always_inline void put_conn_initiator(const conn_initiator_key *key,
+                                               const u8 index,
+                                               const u8 transport_protocol,
+                                               const u64 update_flags) {
+    const conn_initiator initiator = {
+        .last_seen_ns = bpf_ktime_get_ns(),
+        .index = index,
+        .expires_when_idle = transport_protocol == IPPROTO_UDP,
+    };
+    bpf_map_update_elem(&conn_initiators, key, &initiator, update_flags);
+}
+
+// The initiator index of the connection of key, or INITIATOR_UNKNOWN if
+// conn_initiators has none. A UDP flow that went udp_flow_idle_ns without
+// packets has ended, so its entry is removed. The lookup records when the
+// connection was last seen, and whether it expires by the protocol of id. A
+// lookup comes with the connection's first packet after each of the agent's
+// reads of aggregated_flows, which come much more often than udp_flow_idle_ns.
+static __always_inline u8 lookup_conn_initiator(const flow_id *id, const conn_initiator_key *key) {
+    conn_initiator *initiator = (conn_initiator *)bpf_map_lookup_elem(&conn_initiators, key);
+    if (initiator == NULL) {
+        return INITIATOR_UNKNOWN;
+    }
+
+    // Another CPU may have seen the connection after now
+    const u64 now = bpf_ktime_get_ns();
+    if (initiator->expires_when_idle && now >= initiator->last_seen_ns + udp_flow_idle_ns) {
+        bpf_map_delete_elem(&conn_initiators, key);
+        return INITIATOR_UNKNOWN;
+    }
+
+    initiator->last_seen_ns = now;
+    // An entry restored from a file without protocols stops expiring once
+    // its TCP connection is seen
+    initiator->expires_when_idle = id->transport_protocol == IPPROTO_UDP;
+
+    return initiator->index;
+}
+
 // returns INITIATOR_SRC or INITIATOR_DST, but might return INITIATOR_UNKNOWN
 // if the connection initiator couldn't be found. The user-space OBI pipeline
 // will handle this last case heuristically. server_ends comes from
@@ -525,22 +578,20 @@ static inline u8 get_connection_initiator(flow_id *id, u16 flags, const u8 serve
         // A handshake opens a new connection, so it replaces the entry of an
         // earlier one on the same ends whose close wasn't seen, such as one
         // that closed while the agent was restarting
-        bpf_map_update_elem(&conn_initiators, &initiator_key, &initiator_index, BPF_ANY);
+        put_conn_initiator(&initiator_key, initiator_index, id->transport_protocol, BPF_ANY);
     } else if (tracks_udp_initiator(id) &&
                (udp_replies_to_dst_open(id) || udp_replies_to_dst_broadcast(id))) {
         // The reply replaces an entry its first packet made under an agent
         // that didn't know this rule, such as a restored one
         initiator_index = low_is_src ? INITIATOR_HIGH : INITIATOR_LOW;
-        bpf_map_update_elem(&conn_initiators, &initiator_key, &initiator_index, BPF_ANY);
+        put_conn_initiator(&initiator_key, initiator_index, id->transport_protocol, BPF_ANY);
     } else {
-        const u8 *initiator = (const u8 *)bpf_map_lookup_elem(&conn_initiators, &initiator_key);
-        if (initiator != NULL) {
-            initiator_index = *initiator;
-        } else if (tracks_udp_initiator(id)) {
+        initiator_index = lookup_conn_initiator(id, &initiator_key);
+        if (initiator_index == INITIATOR_UNKNOWN && tracks_udp_initiator(id)) {
             initiator_index = udp_first_packet_initiator(&initiator_key, low_is_src);
             if (initiator_index != INITIATOR_UNKNOWN) {
-                bpf_map_update_elem(
-                    &conn_initiators, &initiator_key, &initiator_index, BPF_NOEXIST);
+                put_conn_initiator(
+                    &initiator_key, initiator_index, id->transport_protocol, BPF_NOEXIST);
                 record_udp_open(id);
             }
         }
