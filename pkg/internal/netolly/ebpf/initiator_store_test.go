@@ -50,7 +50,7 @@ func TestInitiatorsFileLayout(t *testing.T) {
 	written, err := os.ReadFile(store.path)
 	require.NoError(t, err)
 	assert.Equal(t,
-		"4f4249434f4e4e49"+"03000000"+"6f1c3b8e2a4d4e5f9a0b1c2d3e4f5a6b"+"01000000"+
+		"4f4249434f4e4e49"+"04000000"+"6f1c3b8e2a4d4e5f9a0b1c2d3e4f5a6b"+"01000000"+
 			"00000000000000000000000000000001"+"00000000000000000000000000000002"+"bb01"+"409c"+"02"+"01",
 		hex.EncodeToString(written))
 }
@@ -102,6 +102,24 @@ func TestReadRecordWithoutExpiry(t *testing.T) {
 	require.NoError(t, binary.Write(&file, binary.LittleEndian, old))
 
 	record, err := readRecord(&file, initiatorsFileVersionWithoutExpiry)
+	require.NoError(t, err)
+	assert.Equal(t, initiatorRecord{
+		LowPort:         443,
+		HighPort:        40000,
+		Initiator:       initiatorHigh,
+		ExpiresWhenIdle: 1,
+	}, record)
+}
+
+// A TCP entry of a version 3 file may be a connection whose packets the agent
+// never sees, seeded from a container's socket behind NAT, so it expires as a
+// version 2 entry does.
+func TestReadRecordOfUnseenTCP(t *testing.T) {
+	saved := initiatorRecord{LowPort: 443, HighPort: 40000, Initiator: initiatorHigh}
+	var file bytes.Buffer
+	require.NoError(t, binary.Write(&file, binary.LittleEndian, saved))
+
+	record, err := readRecord(&file, initiatorsFileVersionUnseenTCP)
 	require.NoError(t, err)
 	assert.Equal(t, initiatorRecord{
 		LowPort:         443,

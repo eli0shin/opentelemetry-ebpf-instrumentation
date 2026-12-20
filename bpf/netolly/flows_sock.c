@@ -429,16 +429,25 @@ static __always_inline void seed_conn_initiator(const struct sock_common *skc) {
 
     conn_initiator_key key;
     const u8 low_is_src = fill_conn_initiator_key(&id, &key);
+    const u64 now = bpf_ktime_get_ns();
 
-    // the flow's source is this socket's local end
-    u8 initiator_index;
-    if (listeners_has_local_end(skc)) {
-        initiator_index = low_is_src ? INITIATOR_HIGH : INITIATOR_LOW;
-    } else {
-        initiator_index = low_is_src ? INITIATOR_LOW : INITIATOR_HIGH;
+    // the first socket of the connection the iterators found keeps directing
+    // it, as both of its ends may be on this host
+    seeded_initiator *found = (seeded_initiator *)bpf_map_lookup_elem(&seeded_initiators, &key);
+    if (found != NULL) {
+        found->seen_ns = now;
+        return;
     }
 
-    put_conn_initiator(&key, initiator_index, IPPROTO_TCP, BPF_NOEXIST);
+    // the flow's source is this socket's local end
+    seeded_initiator seeded = {.seen_ns = now};
+    if (listeners_has_local_end(skc)) {
+        seeded.initiator = low_is_src ? INITIATOR_HIGH : INITIATOR_LOW;
+    } else {
+        seeded.initiator = low_is_src ? INITIATOR_LOW : INITIATOR_HIGH;
+    }
+
+    bpf_map_update_elem(&seeded_initiators, &key, &seeded, BPF_NOEXIST);
 }
 
 // The initiator seeding runs these iterators in two passes: first every

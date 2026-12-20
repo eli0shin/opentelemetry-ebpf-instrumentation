@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/cilium/ebpf/rlimit"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vishvananda/netlink"
 
 	"go.opentelemetry.io/obi/pkg/config"
 	"go.opentelemetry.io/obi/pkg/netolly/flowdef"
@@ -236,6 +238,130 @@ func testClosedConnectionLeavesInitiators(t *testing.T, client, server netip.Add
 	}, flowWait, 100*time.Millisecond, "closed connection still in conn_initiators")
 	require.True(t, fetcher.saveInitiators())
 	assert.False(t, hasSavedInitiator(t, stateDir, client, server), "closed connection still saved")
+}
+
+const (
+	testVethBridge    = "obinat0"
+	testVethContainer = "obinat1"
+)
+
+var (
+	testBridgeAddr    = netip.MustParseAddr("172.18.0.1")
+	testContainerAddr = netip.MustParseAddr("172.18.0.3")
+)
+
+// A container in an LXC, as Docker runs one, connects out through the LXC's
+// NAT. The agent sees only the NAT'd connection on its interfaces, but the
+// socket iterators find the container's socket, whose ends the agent's
+// packets never show and whose close it never sees. Once the connection
+// closes, neither leaves an entry in conn_initiators or the next save.
+func TestClosedConnectionThroughANestedNATLeavesNoInitiator(t *testing.T) {
+	stateDir := t.TempDir()
+	lxcNS := newPeerNetNS(t)
+	containerNS := newNATContainerNetNS(t, lxcNS)
+
+	server := netip.AddrPortFrom(testHostAddr, 63349)
+	ln, err := net.Listen("tcp4", server.String())
+	require.NoError(t, err)
+	t.Cleanup(func() { ln.Close() })
+
+	fetcher := newStatefulSockFlowFetcher(t, stateDir)
+
+	var clientConn net.Conn
+	inNetNS(t, containerNS, func() {
+		var err error
+		clientConn, err = net.Dial("tcp4", server.String())
+		require.NoError(t, err)
+	})
+	t.Cleanup(func() { clientConn.Close() })
+	client := clientConn.LocalAddr().(*net.TCPAddr).AddrPort()
+	require.Equal(t, testContainerAddr, client.Addr())
+
+	serverConn, err := ln.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { serverConn.Close() })
+	natClient := serverConn.RemoteAddr().(*net.TCPAddr).AddrPort()
+	require.Equal(t, testPeerAddr, natClient.Addr(), "the LXC's NAT rewrites the container's address")
+
+	fetcher.seedInitiators()
+
+	exchangeTCP(t, clientConn, serverConn)
+	flows := waitForFlows(t, fetcher, [][2]netip.AddrPort{{natClient, server}, {server, natClient}})
+	require.Equal(t, uint8(InitiatorSrc), flows[0].Initiator, "request flow")
+	require.Equal(t, uint8(InitiatorDst), flows[1].Initiator, "response flow")
+	assert.False(t, hasInitiator(t, fetcher.objects.ConnInitiators, client, server),
+		"the container's connection, whose ends the agent's packets never show")
+
+	require.NoError(t, clientConn.Close())
+	_, err = serverConn.Read(make([]byte, 1))
+	require.Error(t, err, "the server sees the client's close")
+	require.NoError(t, serverConn.Close())
+
+	assert.Eventually(t, func() bool {
+		return !hasInitiator(t, fetcher.objects.ConnInitiators, natClient, server)
+	}, flowWait, 100*time.Millisecond, "closed NAT'd connection still in conn_initiators")
+
+	fetcher.seedInitiators()
+	for _, ends := range [][2]netip.AddrPort{{client, server}, {natClient, server}} {
+		assert.False(t, hasInitiator(t, fetcher.objects.ConnInitiators, ends[0], ends[1]),
+			"closed connection %v in conn_initiators", ends)
+		assert.False(t, hasSeededInitiator(t, fetcher.objects.SeededInitiators, ends[0], ends[1]),
+			"closed connection %v in seeded_initiators", ends)
+	}
+
+	require.True(t, fetcher.saveInitiators())
+	assert.False(t, hasSavedInitiator(t, stateDir, client, server), "container's connection saved")
+	assert.False(t, hasSavedInitiator(t, stateDir, natClient, server), "closed NAT'd connection saved")
+}
+
+// newNATContainerNetNS creates a network namespace inside lxcNS, as Docker
+// creates a container's in an LXC: testContainerAddr on its side of a veth
+// pair, and testBridgeAddr on lxcNS's, which masquerades the container's
+// connections out of lxcNS as testPeerAddr.
+func newNATContainerNetNS(t *testing.T, lxcNS int) int {
+	t.Helper()
+
+	containerNS := unshareNetNS(t)
+
+	inNetNS(t, lxcNS, func() {
+		veth := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: testVethBridge}, PeerName: testVethContainer}
+		require.NoError(t, netlink.LinkAdd(veth))
+
+		container, err := netlink.LinkByName(testVethContainer)
+		require.NoError(t, err)
+		require.NoError(t, netlink.LinkSetNsFd(container, containerNS))
+
+		linkUp(t, testVethBridge, testBridgeAddr)
+		require.NoError(t, os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0o644))
+
+		out, err := exec.Command("iptables", "-t", "nat", "-A", "POSTROUTING",
+			"-s", testContainerAddr.String(), "-o", testVethPeer, "-j", "MASQUERADE").CombinedOutput()
+		require.NoError(t, err, "adding the LXC's NAT rule: %s", out)
+	})
+
+	inNetNS(t, containerNS, func() {
+		linkUp(t, testVethContainer, testContainerAddr)
+
+		require.NoError(t, netlink.RouteAdd(&netlink.Route{Gw: testBridgeAddr.AsSlice()}))
+	})
+
+	return containerNS
+}
+
+func hasSeededInitiator(t *testing.T, m *ebpf.Map, a, b netip.AddrPort) bool {
+	t.Helper()
+
+	var key NetSkConnInitiatorKeyT
+	var value NetSkSeededInitiatorT
+	entries := m.Iterate()
+	for entries.Next(&key, &value) {
+		if isInitiatorKey(&key, a, b) {
+			return true
+		}
+	}
+	require.NoError(t, entries.Err())
+
+	return false
 }
 
 func hasInitiator(t *testing.T, m *ebpf.Map, a, b netip.AddrPort) bool {

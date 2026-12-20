@@ -44,7 +44,7 @@ import (
 )
 
 // $BPF_CLANG and $BPF_CFLAGS are set by the Makefile.
-//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -type flow_metrics_t -type flow_id_t -type flow_record_t -type packet_count_t -type udp_server_key_t -type listener_key -type conn_initiator_key_t -type conn_initiator_t -target $BPF_TARGETS NetSk ../../../../bpf/netolly/flows_sock.c -- -I../../../../bpf
+//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -type flow_metrics_t -type flow_id_t -type flow_record_t -type packet_count_t -type udp_server_key_t -type listener_key -type conn_initiator_key_t -type conn_initiator_t -type seeded_initiator_t -target $BPF_TARGETS NetSk ../../../../bpf/netolly/flows_sock.c -- -I../../../../bpf
 
 // udpFlowIdle is how long a UDP flow must go without packets to have ended,
 // so that its conn_initiators entry leaves and the next packet between its
