@@ -352,6 +352,7 @@ cleanup:
     if (flags & FIN_FLAG || flags & RST_FLAG) {
         bpf_map_delete_elem(&flow_directions, &id);
     }
+    forget_closed_conn_initiator(&id, flags);
     return k_queue_no_bytes;
 }
 

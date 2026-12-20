@@ -499,11 +499,6 @@ static inline u8 get_connection_initiator(flow_id *id, u16 flags, const u8 serve
         }
     }
 
-    // when flow receives FIN or RST, clean flow_directions
-    if (flags & FIN_FLAG || flags & RST_FLAG || flags & FIN_ACK_FLAG || flags & RST_ACK_FLAG) {
-        bpf_map_delete_elem(&conn_initiators, &initiator_key);
-    }
-
     u8 flow_initiator = INITIATOR_UNKNOWN;
     // at this point, we should know the index of the endpoint that initiated the connection.
     // Then we accordingly set whether the initiator is the source or the destination address.
@@ -529,4 +524,18 @@ static inline u8 get_connection_initiator(flow_id *id, u16 flags, const u8 serve
     }
 
     return flow_initiator;
+}
+
+// Removes the conn_initiators entry of a TCP connection that a packet with
+// flags closes. Every packet must be checked, not only the first of its flow
+// in an aggregation period, as a short connection closes in the period it
+// opened in.
+static __always_inline void forget_closed_conn_initiator(flow_id *id, const u16 flags) {
+    if (!(flags & (FIN_FLAG | RST_FLAG | FIN_ACK_FLAG | RST_ACK_FLAG))) {
+        return;
+    }
+
+    conn_initiator_key initiator_key;
+    fill_conn_initiator_key(id, &initiator_key);
+    bpf_map_delete_elem(&conn_initiators, &initiator_key);
 }

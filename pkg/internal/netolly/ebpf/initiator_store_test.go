@@ -41,7 +41,7 @@ func TestInitiatorsFileLayout(t *testing.T) {
 	written, err := os.ReadFile(store.path)
 	require.NoError(t, err)
 	assert.Equal(t,
-		"4f4249434f4e4e49"+"01000000"+"6f1c3b8e2a4d4e5f9a0b1c2d3e4f5a6b"+"01000000"+
+		"4f4249434f4e4e49"+"02000000"+"6f1c3b8e2a4d4e5f9a0b1c2d3e4f5a6b"+"01000000"+
 			"00000000000000000000000000000001"+"00000000000000000000000000000002"+"bb01"+"409c"+"02",
 		hex.EncodeToString(written))
 }
