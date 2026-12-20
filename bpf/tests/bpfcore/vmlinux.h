@@ -98,6 +98,8 @@ enum {
 struct in6_addr {
     union {
         u8 u6_addr8[16];
+        u16 u6_addr16[8];
+        u32 u6_addr32[4];
     } in6_u;
 };
 

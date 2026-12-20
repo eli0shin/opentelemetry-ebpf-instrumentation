@@ -240,9 +240,17 @@ func TestUDPFlowFromOutsideABroadcastsSubnetKeepsItsFirstPacketRule(t *testing.T
 func startUDPFirstPacketRuleNow(t *testing.T) {
 	t.Helper()
 
-	delay := udpFirstPacketDelay
-	udpFirstPacketDelay = 0
-	t.Cleanup(func() { udpFirstPacketDelay = delay })
+	setUDPFirstPacketDelay(t, 0)
+}
+
+// setUDPFirstPacketDelay gives the fetchers the test creates next a startup
+// window of delay.
+func setUDPFirstPacketDelay(t *testing.T, delay time.Duration) {
+	t.Helper()
+
+	previous := udpFirstPacketDelay
+	udpFirstPacketDelay = delay
+	t.Cleanup(func() { udpFirstPacketDelay = previous })
 }
 
 func localEnd(conn *net.UDPConn) netip.AddrPort {

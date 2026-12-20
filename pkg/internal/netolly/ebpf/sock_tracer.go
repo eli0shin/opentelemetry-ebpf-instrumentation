@@ -48,11 +48,15 @@ import (
 
 // udpFirstPacketDelay is how long after the agent starts a UDP flow must
 // first be seen for its first packet to name the initiator. Flows seen
-// earlier were already running. Tests shorten it.
+// earlier were already running, and end once they go as long without
+// packets. Tests shorten it.
 var udpFirstPacketDelay = 2 * time.Minute
 
-// constant defined in flows_common.h as "volatile const"
-const constUDPFirstPacketAfterNs = "udp_first_packet_after_ns"
+// constants defined in flows_common.h as "volatile const"
+const (
+	constUDPFirstPacketAfterNs = "udp_first_packet_after_ns"
+	constUDPFlowIdleNs         = "udp_flow_idle_ns"
+)
 
 // sockFilterObjects are the socket filter and every map of flows_sock.c,
 // without the seeding iterators, which load separately.
@@ -127,6 +131,7 @@ func NewSockFlowFetcher(
 		constTraceMessages:         uint8(traceMsgs),
 		constPortGuessing:          portGuessing,
 		constUDPFirstPacketAfterNs: startTime + uint64(udpFirstPacketDelay),
+		constUDPFlowIdleNs:         uint64(udpFirstPacketDelay),
 		gBpfDebug:                  cfg.BpfDebug,
 	}); err != nil {
 		return nil, fmt.Errorf("rewriting BPF constants: %w", err)
