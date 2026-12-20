@@ -350,7 +350,9 @@ static __always_inline bool udp_running_since_startup(const conn_initiator_key *
     if (last_seen == NULL) {
         return false;
     }
-    if (now - *last_seen < udp_flow_idle_ns) {
+    // another CPU may have seen the flow after now was read
+    const u64 seen = *last_seen;
+    if (seen >= now || now - seen < udp_flow_idle_ns) {
         *last_seen = now;
         return true;
     }
