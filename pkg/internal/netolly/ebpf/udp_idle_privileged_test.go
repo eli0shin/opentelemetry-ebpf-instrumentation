@@ -24,7 +24,8 @@ const testFlowIdle = 3 * time.Second
 
 // A UDP flow that goes the idle window without packets leaves
 // conn_initiators and the saved initiators, while one that keeps sending
-// stays, and keeps its direction under the next agent.
+// stays, and keeps its direction under the next agent, however long no agent
+// ran.
 func TestIdleUDPFlowLeavesTheSavedInitiators(t *testing.T) {
 	setUDPFlowIdle(t, testFlowIdle)
 	startUDPFirstPacketRuleNow(t)
@@ -62,6 +63,15 @@ func TestIdleUDPFlowLeavesTheSavedInitiators(t *testing.T) {
 	assert.True(t, hasSavedInitiator(t, stateDir, activeHost, activePeer), "active flow not saved")
 
 	require.NoError(t, fetcher.Close())
+
+	// The active flow keeps sending for longer than the idle window while no
+	// agent runs, as through a pod roll: the time the agent is down isn't
+	// time the flow was idle
+	downEnd := time.Now().Add(testFlowIdle + testFlowIdle/2)
+	for time.Now().Before(downEnd) {
+		sendAndReceive(t, activeRemote, activeLocal)
+		time.Sleep(testFlowIdle / 4)
+	}
 
 	// The next agent can't take the flow's initiator from a first packet,
 	// so only the saved entry can direct it

@@ -41,7 +41,6 @@ func TestInitiatorsFileLayout(t *testing.T) {
 		LowPort:         443,
 		HighPort:        40000,
 		Initiator:       initiatorHigh,
-		LastSeenNs:      0x0102030405060708,
 		ExpiresWhenIdle: 1,
 	}
 	record.LowIP[15] = 1
@@ -52,8 +51,7 @@ func TestInitiatorsFileLayout(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t,
 		"4f4249434f4e4e49"+"03000000"+"6f1c3b8e2a4d4e5f9a0b1c2d3e4f5a6b"+"01000000"+
-			"00000000000000000000000000000001"+"00000000000000000000000000000002"+"bb01"+"409c"+"02"+
-			"0807060504030201"+"01",
+			"00000000000000000000000000000001"+"00000000000000000000000000000002"+"bb01"+"409c"+"02"+"01",
 		hex.EncodeToString(written))
 }
 
@@ -95,37 +93,35 @@ func TestRestoreRejectsAnUnknownVersion(t *testing.T) {
 	assert.ErrorContains(t, store.restore(nil), "unknown format")
 }
 
-// An entry of a version 2 file, which has no last-seen time or protocol,
-// counts as a UDP flow's seen at restore: it leaves after the idle window
-// unless a packet sees it.
-func TestReadRecordWithoutLastSeen(t *testing.T) {
-	old := initiatorRecordWithoutLastSeen{LowPort: 443, HighPort: 40000, Initiator: initiatorHigh}
+// An entry of a version 2 file, which doesn't say whether it is a UDP
+// flow's, counts as one: it leaves after the idle window unless a packet
+// sees it.
+func TestReadRecordWithoutExpiry(t *testing.T) {
+	old := initiatorRecordWithoutExpiry{LowPort: 443, HighPort: 40000, Initiator: initiatorHigh}
 	var file bytes.Buffer
 	require.NoError(t, binary.Write(&file, binary.LittleEndian, old))
 
-	const nowNs = 5_000_000_000
-	record, err := readRecord(&file, initiatorsFileVersionWithoutLastSeen, nowNs)
+	record, err := readRecord(&file, initiatorsFileVersionWithoutExpiry)
 	require.NoError(t, err)
 	assert.Equal(t, initiatorRecord{
 		LowPort:         443,
 		HighPort:        40000,
 		Initiator:       initiatorHigh,
-		LastSeenNs:      nowNs,
 		ExpiresWhenIdle: 1,
 	}, record)
 }
 
-func TestIdleRecords(t *testing.T) {
+func TestIdleEntries(t *testing.T) {
 	store := testInitiatorStore(t, testBootID)
 	idleNs := uint64(store.udpFlowIdle)
 	const lastSeenNs = 10_000_000_000
 
-	udp := initiatorRecord{LastSeenNs: lastSeenNs, ExpiresWhenIdle: 1}
+	udp := NetSkConnInitiatorT{LastSeenNs: lastSeenNs, ExpiresWhenIdle: 1}
 	assert.False(t, store.idle(&udp, lastSeenNs+idleNs-1), "a UDP flow within the window")
 	assert.True(t, store.idle(&udp, lastSeenNs+idleNs), "a UDP flow idle for the window")
 	assert.False(t, store.idle(&udp, lastSeenNs-1), "a UDP flow seen after the read began")
 
-	tcp := initiatorRecord{LastSeenNs: lastSeenNs}
+	tcp := NetSkConnInitiatorT{LastSeenNs: lastSeenNs}
 	assert.False(t, store.idle(&tcp, lastSeenNs+10*idleNs), "a TCP connection leaves with its close")
 }
 

@@ -31,13 +31,13 @@ const (
 	// layout changes still reads the file an older build wrote. A change to
 	// the file's layout needs a new version. Version 2 also discards the
 	// files of builds that kept closed connections, which would otherwise
-	// fill the map again on every restart. Version 3 adds when each entry was
-	// last seen, and whether it expires when idle.
+	// fill the map again on every restart. Version 3 adds whether each entry
+	// expires when idle.
 	initiatorsFileVersion uint32 = 3
 
-	// initiatorsFileVersionWithoutLastSeen is the previous version, which
-	// this one still restores
-	initiatorsFileVersionWithoutLastSeen uint32 = 2
+	// initiatorsFileVersionWithoutExpiry is the previous version, which this
+	// one still restores
+	initiatorsFileVersionWithoutExpiry uint32 = 2
 
 	// initiatorsSaveInterval is how often a running agent saves the
 	// initiators, for when it stops without closing
@@ -73,15 +73,16 @@ type initiatorRecord struct {
 	LowPort   uint16
 	HighPort  uint16
 	Initiator uint8
-	// LastSeenNs is monotonic, which the next agent can compare with its own
-	// clock as it only restores a file of its boot
-	LastSeenNs      uint64
+	// ExpiresWhenIdle is conn_initiator's expires_when_idle. The file has no
+	// last-seen time: every entry it holds was live when it was saved, as
+	// the save leaves idle ones out, so each counts as seen at restore. Time
+	// the agent was down isn't time the flow was idle.
 	ExpiresWhenIdle uint8
 }
 
-// initiatorRecordWithoutLastSeen is an entry in a file of
-// initiatorsFileVersionWithoutLastSeen
-type initiatorRecordWithoutLastSeen struct {
+// initiatorRecordWithoutExpiry is an entry in a file of
+// initiatorsFileVersionWithoutExpiry
+type initiatorRecordWithoutExpiry struct {
 	LowIP     [16]byte
 	HighIP    [16]byte
 	LowPort   uint16
@@ -89,20 +90,19 @@ type initiatorRecordWithoutLastSeen struct {
 	Initiator uint8
 }
 
-// seenAt returns r as an entry seen at nowNs that expires when idle. Its
-// file doesn't say how long ago it was seen, nor whether it is a UDP flow's,
-// so it counts as a UDP flow seen at restore: the flow keeps its entry with
-// its next packet, and an ended one leaves after the idle window. A TCP
-// connection's next packet within the window stops its entry expiring
-// (lookup_conn_initiator); one with no packet by then loses its entry.
-func (r *initiatorRecordWithoutLastSeen) seenAt(nowNs uint64) initiatorRecord {
+// expiring returns r as an entry that expires when idle. Its file doesn't
+// say whether it is a UDP flow's, nor whether its flow was still live, so it
+// counts as a UDP flow's: the flow keeps its entry with its next packet, and
+// an ended one leaves after the idle window. A TCP connection's next packet
+// within the window stops its entry expiring (lookup_conn_initiator); one
+// with no packet by then loses its entry.
+func (r *initiatorRecordWithoutExpiry) expiring() initiatorRecord {
 	return initiatorRecord{
 		LowIP:           r.LowIP,
 		HighIP:          r.HighIP,
 		LowPort:         r.LowPort,
 		HighPort:        r.HighPort,
 		Initiator:       r.Initiator,
-		LastSeenNs:      nowNs,
 		ExpiresWhenIdle: 1,
 	}
 }
@@ -114,14 +114,14 @@ func recordOf(key *NetSkConnInitiatorKeyT, initiator *NetSkConnInitiatorT) initi
 		LowPort:         key.LowIpPort,
 		HighPort:        key.HighIpPort,
 		Initiator:       initiator.Index,
-		LastSeenNs:      initiator.LastSeenNs,
 		ExpiresWhenIdle: initiator.ExpiresWhenIdle,
 	}
 }
 
-func (r *initiatorRecord) value() NetSkConnInitiatorT {
+// value returns r as a conn_initiators entry seen at nowNs
+func (r *initiatorRecord) value(nowNs uint64) NetSkConnInitiatorT {
 	return NetSkConnInitiatorT{
-		LastSeenNs:      r.LastSeenNs,
+		LastSeenNs:      nowNs,
 		Index:           r.Initiator,
 		ExpiresWhenIdle: r.ExpiresWhenIdle,
 	}
@@ -203,7 +203,7 @@ func (s *initiatorStore) restore(m *ebpf.Map) error {
 		return fmt.Errorf("reading the connection initiators file %s: %w", s.path, err)
 	}
 	if header.Magic != initiatorsFileMagic ||
-		(header.Version != initiatorsFileVersion && header.Version != initiatorsFileVersionWithoutLastSeen) {
+		(header.Version != initiatorsFileVersion && header.Version != initiatorsFileVersionWithoutExpiry) {
 		return fmt.Errorf("the connection initiators file %s has an unknown format, version %d",
 			s.path, header.Version)
 	}
@@ -226,7 +226,7 @@ func (s *initiatorStore) restoreRecords(rd io.Reader, header *initiatorsFileHead
 	nowNs := uint64(timing.MonoTimeNow())
 	restored := 0
 	for range header.Count {
-		record, err := readRecord(rd, header.Version, nowNs)
+		record, err := readRecord(rd, header.Version)
 		if err != nil {
 			return restored, err
 		}
@@ -237,11 +237,11 @@ func (s *initiatorStore) restoreRecords(rd io.Reader, header *initiatorsFileHead
 		// seen in their startup window as unknown, which would leave a later
 		// flow between the same ends unknown. Those still running are first
 		// seen again in this agent's.
-		if record.Initiator == initiatorUnknown || s.idle(&record, nowNs) {
+		if record.Initiator == initiatorUnknown {
 			continue
 		}
 
-		err = m.Update(record.key(), record.value(), ebpf.UpdateNoExist)
+		err = m.Update(record.key(), record.value(nowNs), ebpf.UpdateNoExist)
 		if errors.Is(err, ebpf.ErrKeyExist) {
 			continue
 		}
@@ -255,12 +255,12 @@ func (s *initiatorStore) restoreRecords(rd io.Reader, header *initiatorsFileHead
 }
 
 // readRecord reads an entry from a file of version, as an entry of this
-// version that one without a last-seen time had at nowNs.
-func readRecord(rd io.Reader, version uint32, nowNs uint64) (initiatorRecord, error) {
-	if version == initiatorsFileVersionWithoutLastSeen {
-		var record initiatorRecordWithoutLastSeen
+// version.
+func readRecord(rd io.Reader, version uint32) (initiatorRecord, error) {
+	if version == initiatorsFileVersionWithoutExpiry {
+		var record initiatorRecordWithoutExpiry
 		err := binary.Read(rd, binary.LittleEndian, &record)
-		return record.seenAt(nowNs), err
+		return record.expiring(), err
 	}
 
 	var record initiatorRecord
@@ -268,11 +268,11 @@ func readRecord(rd io.Reader, version uint32, nowNs uint64) (initiatorRecord, er
 	return record, err
 }
 
-// idle returns whether record is a UDP flow's that went s.udpFlowIdle
+// idle returns whether initiator is a UDP flow's that went s.udpFlowIdle
 // without packets by nowNs, and so has ended, as lookup_conn_initiator
 // decides. An entry seen after nowNs isn't idle.
-func (s *initiatorStore) idle(record *initiatorRecord, nowNs uint64) bool {
-	return record.ExpiresWhenIdle != 0 && nowNs >= record.LastSeenNs+uint64(s.udpFlowIdle)
+func (s *initiatorStore) idle(initiator *NetSkConnInitiatorT, nowNs uint64) bool {
+	return initiator.ExpiresWhenIdle != 0 && nowNs >= initiator.LastSeenNs+uint64(s.udpFlowIdle)
 }
 
 // save replaces the file with records, which readRecords read.
@@ -296,12 +296,11 @@ func (s *initiatorStore) readRecords(m *ebpf.Map) ([]initiatorRecord, error) {
 	var initiator NetSkConnInitiatorT
 	entries := m.Iterate()
 	for entries.Next(&key, &initiator) {
-		record := recordOf(&key, &initiator)
-		if s.idle(&record, nowNs) {
+		if s.idle(&initiator, nowNs) {
 			idleKeys = append(idleKeys, key)
 			continue
 		}
-		records = append(records, record)
+		records = append(records, recordOf(&key, &initiator))
 	}
 	if err := entries.Err(); err != nil {
 		return nil, fmt.Errorf("reading connection initiators: %w", err)
@@ -330,8 +329,7 @@ func (s *initiatorStore) removeIdle(m *ebpf.Map, keys []NetSkConnInitiatorKeyT, 
 			return err
 		}
 
-		record := recordOf(&keys[i], &initiator)
-		if !s.idle(&record, nowNs) {
+		if !s.idle(&initiator, nowNs) {
 			continue
 		}
 
