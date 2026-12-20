@@ -179,9 +179,10 @@ func restoreRecords(rd io.Reader, count uint32, m *ebpf.Map) (int, error) {
 		if record.Initiator > initiatorHigh {
 			return restored, fmt.Errorf("unknown initiator %d", record.Initiator)
 		}
-		// Older agents saved UDP flows first seen in their startup window as
-		// unknown, which would leave a later flow between the same ends
-		// unknown. Those still running are first seen again in this agent's.
+		// Agents of this file version before udp_startup_flows saved UDP flows
+		// first seen in their startup window as unknown, which would leave a
+		// later flow between the same ends unknown. Those still running are
+		// first seen again in this agent's.
 		if record.Initiator == initiatorUnknown {
 			continue
 		}

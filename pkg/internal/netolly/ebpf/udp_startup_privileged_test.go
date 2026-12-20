@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cilium/ebpf"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -65,21 +64,4 @@ func TestUDPFlowAfterOneRunningAtStartupIsDirectedByItsFirstPacket(t *testing.T)
 	flows := waitForFlows(t, fetcher, [][2]netip.AddrPort{{hostEnd, peerEnd}, {peerEnd, hostEnd}})
 	assert.Equal(t, uint8(InitiatorSrc), flows[0].Initiator, "the new flow's first packet")
 	assert.Equal(t, uint8(InitiatorDst), flows[1].Initiator, "the new flow's reply")
-}
-
-// hasInitiator returns whether m has an entry for the flow between a and b.
-func hasInitiator(t *testing.T, m *ebpf.Map, a, b netip.AddrPort) bool {
-	t.Helper()
-
-	var key NetSkConnInitiatorKeyT
-	var value uint8
-	entries := m.Iterate()
-	for entries.Next(&key, &value) {
-		if isInitiatorKey(&key, a, b) {
-			return true
-		}
-	}
-	require.NoError(t, entries.Err())
-
-	return false
 }
