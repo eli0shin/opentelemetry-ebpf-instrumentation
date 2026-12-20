@@ -242,7 +242,7 @@ func hasInitiator(t *testing.T, m *ebpf.Map, a, b netip.AddrPort) bool {
 	t.Helper()
 
 	var key NetSkConnInitiatorKeyT
-	var value uint8
+	var value NetSkConnInitiatorT
 	entries := m.Iterate()
 	for entries.Next(&key, &value) {
 		if isInitiatorKey(&key, a, b) {
@@ -295,11 +295,12 @@ func recordInitiator(t *testing.T, m *ebpf.Map, initiator, other netip.AddrPort)
 	t.Helper()
 
 	var key NetSkConnInitiatorKeyT
-	var value uint8
+	var value NetSkConnInitiatorT
 	entries := m.Iterate()
 	for entries.Next(&key, &value) {
 		if isInitiatorKey(&key, initiator, other) {
-			require.NoError(t, m.Put(key, initiatorIndex(&key, initiator)))
+			value.Index = initiatorIndex(&key, initiator)
+			require.NoError(t, m.Put(key, value))
 			return
 		}
 	}

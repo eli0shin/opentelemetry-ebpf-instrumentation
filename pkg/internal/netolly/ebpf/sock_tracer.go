@@ -44,13 +44,20 @@ import (
 )
 
 // $BPF_CLANG and $BPF_CFLAGS are set by the Makefile.
-//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -type flow_metrics_t -type flow_id_t -type flow_record_t -type packet_count_t -type udp_server_key_t -type listener_key -type conn_initiator_key_t -target $BPF_TARGETS NetSk ../../../../bpf/netolly/flows_sock.c -- -I../../../../bpf
+//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -type flow_metrics_t -type flow_id_t -type flow_record_t -type packet_count_t -type udp_server_key_t -type listener_key -type conn_initiator_key_t -type conn_initiator_t -target $BPF_TARGETS NetSk ../../../../bpf/netolly/flows_sock.c -- -I../../../../bpf
+
+// udpFlowIdle is how long a UDP flow must go without packets to have ended,
+// so that its conn_initiators entry leaves and the next packet between its
+// ends opens a new flow. It is conntrack's timeout for a UDP stream. Running
+// flows send far more often: video, cluster heartbeats and VPN keepalives go
+// at most seconds without a packet. Tests shorten it.
+var udpFlowIdle = 2 * time.Minute
 
 // udpFirstPacketDelay is how long after the agent starts a UDP flow must
 // first be seen for its first packet to name the initiator. Flows seen
-// earlier were already running, and end once they go as long without
-// packets. Tests shorten it.
-var udpFirstPacketDelay = 2 * time.Minute
+// earlier were already running, as a running flow goes no longer than
+// udpFlowIdle without packets. Tests shorten it.
+var udpFirstPacketDelay = udpFlowIdle
 
 // constants defined in flows_common.h as "volatile const"
 const (
@@ -131,7 +138,7 @@ func NewSockFlowFetcher(
 		constTraceMessages:         uint8(traceMsgs),
 		constPortGuessing:          portGuessing,
 		constUDPFirstPacketAfterNs: startTime + uint64(udpFirstPacketDelay),
-		constUDPFlowIdleNs:         uint64(udpFirstPacketDelay),
+		constUDPFlowIdleNs:         uint64(udpFlowIdle),
 		gBpfDebug:                  cfg.BpfDebug,
 	}); err != nil {
 		return nil, fmt.Errorf("rewriting BPF constants: %w", err)
@@ -156,7 +163,7 @@ func NewSockFlowFetcher(
 
 	// The previous agent's initiators go in before the filter sees a packet,
 	// which would record a running UDP flow as one of unknown initiator.
-	initiators := restoreInitiators(stateDir, objects.ConnInitiators)
+	initiators := restoreInitiators(stateDir, objects.ConnInitiators, udpFlowIdle)
 
 	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW, int(htons(unix.ETH_P_ALL)))
 	if err == nil {
@@ -220,8 +227,8 @@ func (m *SockFlowFetcher) seedInitiators() bool {
 
 // restoreInitiators puts the initiators a previous agent saved in stateDir
 // into m, and returns the store to save them to, or nil if there is none.
-func restoreInitiators(stateDir string, m *ebpf.Map) *initiatorStore {
-	store, err := newInitiatorStore(stateDir)
+func restoreInitiators(stateDir string, m *ebpf.Map, udpFlowIdle time.Duration) *initiatorStore {
+	store, err := newInitiatorStore(stateDir, udpFlowIdle)
 	if err != nil {
 		tlog().Warn("can't keep connection initiators across restarts", "error", err)
 		return nil
@@ -289,7 +296,7 @@ func (m *SockFlowFetcher) readInitiators() (records []initiatorRecord, open bool
 		return nil, false, nil
 	}
 
-	records, err = readRecords(m.objects.ConnInitiators)
+	records, err = m.initiators.readRecords(m.objects.ConnInitiators)
 	return records, true, err
 }
 
@@ -299,7 +306,7 @@ func (m *SockFlowFetcher) saveFinalInitiators(connInitiators *ebpf.Map) error {
 	m.saveMu.Lock()
 	defer m.saveMu.Unlock()
 
-	records, err := readRecords(connInitiators)
+	records, err := m.initiators.readRecords(connInitiators)
 	if err != nil {
 		return err
 	}

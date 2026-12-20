@@ -438,7 +438,7 @@ static __always_inline void seed_conn_initiator(const struct sock_common *skc) {
         initiator_index = low_is_src ? INITIATOR_LOW : INITIATOR_HIGH;
     }
 
-    bpf_map_update_elem(&conn_initiators, &key, &initiator_index, BPF_NOEXIST);
+    put_conn_initiator(&key, initiator_index, IPPROTO_TCP, BPF_NOEXIST);
 }
 
 // The initiator seeding runs these iterators in two passes: first every

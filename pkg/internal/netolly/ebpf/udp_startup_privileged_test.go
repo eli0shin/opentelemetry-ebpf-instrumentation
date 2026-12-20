@@ -25,6 +25,7 @@ const testStartupWindow = 4 * time.Second
 // directed by its own first packet.
 func TestUDPFlowAfterOneRunningAtStartupIsDirectedByItsFirstPacket(t *testing.T) {
 	setUDPFirstPacketDelay(t, testStartupWindow)
+	setUDPFlowIdle(t, testStartupWindow)
 	peerNS := newPeerNetNS(t)
 
 	local := listenUDP(t, netip.AddrPortFrom(testHostAddr, 0).String())

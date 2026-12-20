@@ -6,10 +6,13 @@
 package ebpf // import "go.opentelemetry.io/obi/pkg/internal/netolly/ebpf"
 
 import (
+	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -22,9 +25,10 @@ func testInitiatorStore(t *testing.T, bootID uuid.UUID) *initiatorStore {
 	t.Helper()
 
 	return &initiatorStore{
-		log:    tlog(),
-		path:   filepath.Join(t.TempDir(), initiatorsFileName),
-		bootID: bootID,
+		log:         tlog(),
+		path:        filepath.Join(t.TempDir(), initiatorsFileName),
+		bootID:      bootID,
+		udpFlowIdle: time.Minute,
 	}
 }
 
@@ -33,7 +37,12 @@ func testInitiatorStore(t *testing.T, bootID uuid.UUID) *initiatorStore {
 func TestInitiatorsFileLayout(t *testing.T) {
 	store := testInitiatorStore(t, testBootID)
 
-	record := initiatorRecord{LowPort: 443, HighPort: 40000, Initiator: initiatorHigh}
+	record := initiatorRecord{
+		LowPort:         443,
+		HighPort:        40000,
+		Initiator:       initiatorHigh,
+		ExpiresWhenIdle: 1,
+	}
 	record.LowIP[15] = 1
 	record.HighIP[15] = 2
 	require.NoError(t, store.write([]initiatorRecord{record}))
@@ -41,8 +50,8 @@ func TestInitiatorsFileLayout(t *testing.T) {
 	written, err := os.ReadFile(store.path)
 	require.NoError(t, err)
 	assert.Equal(t,
-		"4f4249434f4e4e49"+"02000000"+"6f1c3b8e2a4d4e5f9a0b1c2d3e4f5a6b"+"01000000"+
-			"00000000000000000000000000000001"+"00000000000000000000000000000002"+"bb01"+"409c"+"02",
+		"4f4249434f4e4e49"+"03000000"+"6f1c3b8e2a4d4e5f9a0b1c2d3e4f5a6b"+"01000000"+
+			"00000000000000000000000000000001"+"00000000000000000000000000000002"+"bb01"+"409c"+"02"+"01",
 		hex.EncodeToString(written))
 }
 
@@ -84,8 +93,40 @@ func TestRestoreRejectsAnUnknownVersion(t *testing.T) {
 	assert.ErrorContains(t, store.restore(nil), "unknown format")
 }
 
+// An entry of a version 2 file, which doesn't say whether it is a UDP
+// flow's, counts as one: it leaves after the idle window unless a packet
+// sees it.
+func TestReadRecordWithoutExpiry(t *testing.T) {
+	old := initiatorRecordWithoutExpiry{LowPort: 443, HighPort: 40000, Initiator: initiatorHigh}
+	var file bytes.Buffer
+	require.NoError(t, binary.Write(&file, binary.LittleEndian, old))
+
+	record, err := readRecord(&file, initiatorsFileVersionWithoutExpiry)
+	require.NoError(t, err)
+	assert.Equal(t, initiatorRecord{
+		LowPort:         443,
+		HighPort:        40000,
+		Initiator:       initiatorHigh,
+		ExpiresWhenIdle: 1,
+	}, record)
+}
+
+func TestIdleEntries(t *testing.T) {
+	store := testInitiatorStore(t, testBootID)
+	idleNs := uint64(store.udpFlowIdle)
+	const lastSeenNs = 10_000_000_000
+
+	udp := NetSkConnInitiatorT{LastSeenNs: lastSeenNs, ExpiresWhenIdle: 1}
+	assert.False(t, store.idle(&udp, lastSeenNs+idleNs-1), "a UDP flow within the window")
+	assert.True(t, store.idle(&udp, lastSeenNs+idleNs), "a UDP flow idle for the window")
+	assert.False(t, store.idle(&udp, lastSeenNs-1), "a UDP flow seen after the read began")
+
+	tcp := NetSkConnInitiatorT{LastSeenNs: lastSeenNs}
+	assert.False(t, store.idle(&tcp, lastSeenNs+10*idleNs), "a TCP connection leaves with its close")
+}
+
 func TestNewInitiatorStoreWithoutAStateDir(t *testing.T) {
-	store, err := newInitiatorStore("")
+	store, err := newInitiatorStore("", time.Minute)
 	require.NoError(t, err)
 	assert.Nil(t, store)
 }
