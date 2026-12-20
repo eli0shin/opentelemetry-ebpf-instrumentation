@@ -27,8 +27,10 @@ const (
 	// initiatorsFileVersion is the version of the initiators file's layout,
 	// which is its own rather than the BPF map's, so that a build whose map
 	// layout changes still reads the file an older build wrote. A change to
-	// the file's layout needs a new version.
-	initiatorsFileVersion uint32 = 1
+	// the file's layout needs a new version. Version 2 also discards the
+	// files of builds that kept closed connections, which would otherwise
+	// fill the map again on every restart.
+	initiatorsFileVersion uint32 = 2
 
 	// initiatorsSaveInterval is how often a running agent saves the
 	// initiators, for when it stops without closing

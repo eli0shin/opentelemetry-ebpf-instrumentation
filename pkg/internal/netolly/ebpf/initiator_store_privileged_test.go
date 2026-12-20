@@ -6,10 +6,13 @@
 package ebpf // import "go.opentelemetry.io/obi/pkg/internal/netolly/ebpf"
 
 import (
+	"encoding/binary"
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/rlimit"
@@ -155,6 +158,118 @@ func TestHandshakeReplacesAStaleInitiator(t *testing.T) {
 	flows := waitForFlows(t, fetcher, [][2]netip.AddrPort{{client, server}, {server, client}})
 	assert.Equal(t, uint8(InitiatorSrc), flows[0].Initiator, "request flow")
 	assert.Equal(t, uint8(InitiatorDst), flows[1].Initiator, "response flow")
+}
+
+// A TCP connection that closes leaves conn_initiators and the next save, even
+// when it closes in the aggregation period its other packets came in, as a
+// short request does. A closed connection's entry would otherwise fill the
+// map, and be saved and restored, until LRU eviction took live ones.
+func TestClosedConnectionLeavesTheSavedInitiators(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		client netip.AddrPort
+		server netip.AddrPort
+		// abort closes the server with a RST rather than a FIN
+		abort bool
+	}{
+		{
+			name:   "FIN",
+			client: netip.AddrPortFrom(testHostAddr, 40014),
+			server: netip.AddrPortFrom(testPeerAddr, 63347),
+		},
+		{
+			name:   "RST",
+			client: netip.AddrPortFrom(testHostAddr, 40015),
+			server: netip.AddrPortFrom(testPeerAddr, 63348),
+			abort:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testClosedConnectionLeavesInitiators(t, tc.client, tc.server, tc.abort)
+		})
+	}
+}
+
+func testClosedConnectionLeavesInitiators(t *testing.T, client, server netip.AddrPort, abort bool) {
+	stateDir := t.TempDir()
+	peerNS := newPeerNetNS(t)
+	fetcher := newStatefulSockFlowFetcher(t, stateDir)
+
+	var ln net.Listener
+	inNetNS(t, peerNS, func() {
+		var err error
+		ln, err = net.Listen("tcp4", server.String())
+		require.NoError(t, err)
+	})
+	t.Cleanup(func() { ln.Close() })
+
+	dialer := net.Dialer{LocalAddr: net.TCPAddrFromAddrPort(client)}
+	clientConn, err := dialer.Dial("tcp4", server.String())
+	require.NoError(t, err)
+	t.Cleanup(func() { clientConn.Close() })
+
+	serverConn, err := ln.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { serverConn.Close() })
+
+	exchangeTCP(t, clientConn, serverConn)
+	require.True(t, hasInitiator(t, fetcher.objects.ConnInitiators, client, server), "open connection")
+	require.True(t, fetcher.saveInitiators())
+	require.True(t, hasSavedInitiator(t, stateDir, client, server), "open connection")
+
+	// The server closes first, so that its throwaway namespace rather than
+	// the client's keeps the TIME_WAIT of the client's port
+	if abort {
+		require.NoError(t, serverConn.(*net.TCPConn).SetLinger(0))
+	}
+	require.NoError(t, serverConn.Close())
+	_, err = clientConn.Read(make([]byte, 1))
+	require.Error(t, err, "the client sees the server's close")
+	require.NoError(t, clientConn.Close())
+
+	assert.Eventually(t, func() bool {
+		return !hasInitiator(t, fetcher.objects.ConnInitiators, client, server)
+	}, flowWait, 100*time.Millisecond, "closed connection still in conn_initiators")
+	require.True(t, fetcher.saveInitiators())
+	assert.False(t, hasSavedInitiator(t, stateDir, client, server), "closed connection still saved")
+}
+
+func hasInitiator(t *testing.T, m *ebpf.Map, a, b netip.AddrPort) bool {
+	t.Helper()
+
+	var key NetSkConnInitiatorKeyT
+	var value uint8
+	entries := m.Iterate()
+	for entries.Next(&key, &value) {
+		if isInitiatorKey(&key, a, b) {
+			return true
+		}
+	}
+	require.NoError(t, entries.Err())
+
+	return false
+}
+
+func hasSavedInitiator(t *testing.T, stateDir string, a, b netip.AddrPort) bool {
+	t.Helper()
+
+	file, err := os.Open(filepath.Join(stateDir, initiatorsFileName))
+	require.NoError(t, err)
+	defer file.Close()
+
+	var header initiatorsFileHeader
+	require.NoError(t, binary.Read(file, binary.LittleEndian, &header))
+	records := make([]initiatorRecord, header.Count)
+	require.NoError(t, binary.Read(file, binary.LittleEndian, records))
+
+	for _, record := range records {
+		key := record.key()
+		if isInitiatorKey(&key, a, b) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func newStatefulSockFlowFetcher(t *testing.T, stateDir string) *SockFlowFetcher {
