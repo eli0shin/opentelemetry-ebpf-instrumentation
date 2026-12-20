@@ -18,6 +18,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 
+	"go.opentelemetry.io/obi/pkg/ebpf/timing"
 	convenience "go.opentelemetry.io/obi/pkg/internal/ebpf/convenience"
 )
 
@@ -25,7 +26,7 @@ import (
 // new listeners, pods and UDP binds.
 const seedInterval = time.Minute
 
-// seedPrograms are the socket iterators in flows_sock.c that seed conn_initiators.
+// seedPrograms are the socket iterators in flows_sock.c that seed seeded_initiators.
 type seedPrograms struct {
 	TaskFileListeners *ebpf.Program `ebpf:"obi_iter_task_file_listeners"`
 	TCPListeners      *ebpf.Program `ebpf:"obi_iter_tcp_listeners"`
@@ -51,10 +52,11 @@ type initiatorSeeder struct {
 	// listener passes first, then connection passes
 	passes []*link.Iter
 
-	listeners  *ebpf.Map
-	udpBinds   *ebpf.Map
-	udpServers *ebpf.Map
-	localAddrs *ebpf.Map
+	listeners        *ebpf.Map
+	seededInitiators *ebpf.Map
+	udpBinds         *ebpf.Map
+	udpServers       *ebpf.Map
+	localAddrs       *ebpf.Map
 
 	ownNetNS uint32
 }
@@ -74,12 +76,13 @@ func loadInitiatorSeeder(
 	}
 
 	s := &initiatorSeeder{
-		log:        tlog().With("component", "netolly.InitiatorSeeder"),
-		listeners:  maps.Listeners,
-		udpBinds:   maps.UdpBinds,
-		udpServers: maps.UdpServers,
-		localAddrs: maps.LocalAddrs,
-		ownNetNS:   netNS,
+		log:              tlog().With("component", "netolly.InitiatorSeeder"),
+		listeners:        maps.Listeners,
+		seededInitiators: maps.SeededInitiators,
+		udpBinds:         maps.UdpBinds,
+		udpServers:       maps.UdpServers,
+		localAddrs:       maps.LocalAddrs,
+		ownNetNS:         netNS,
 	}
 
 	if err := convenience.LoadSpec(spec, &s.programs, nil, sharedMaps, mu, "", nil); err != nil {
@@ -123,20 +126,54 @@ func (s *initiatorSeeder) Close() error {
 }
 
 // seed walks every socket once: it records listeners and UDP binds, seeds
-// conn_initiators for every established TCP connection, then rewrites
-// udp_servers and local_addrs.
+// seeded_initiators for every established TCP connection and drops the
+// connections it no longer finds, then rewrites udp_servers and local_addrs.
 func (s *initiatorSeeder) seed() error {
 	if err := errors.Join(clearMap(s.listeners), clearMap(s.udpBinds)); err != nil {
 		return fmt.Errorf("clearing the previous walk: %w", err)
 	}
 
+	walkStart := uint64(timing.MonoTimeNow())
 	for _, pass := range s.passes {
 		if err := runIter(pass); err != nil {
 			return err
 		}
 	}
 
+	if err := deleteSeededBefore(s.seededInitiators, walkStart); err != nil {
+		return fmt.Errorf("dropping the initiators of closed connections: %w", err)
+	}
+
 	return s.syncUDPServers()
+}
+
+// deleteSeededBefore deletes the seeded_initiators entries the iterators last
+// saw before seenNs, in bpf_ktime_get_ns time: those of connections a walk
+// since then didn't find open. The packets of some, such as a container's
+// behind NAT, never cross the agent's interfaces, so their close is never
+// seen.
+func deleteSeededBefore(m *ebpf.Map, seenNs uint64) error {
+	var stale []NetSkConnInitiatorKeyT
+	var key NetSkConnInitiatorKeyT
+	var seeded NetSkSeededInitiatorT
+	entries := m.Iterate()
+	for entries.Next(&key, &seeded) {
+		if seeded.SeenNs < seenNs {
+			stale = append(stale, key)
+		}
+	}
+	if err := entries.Err(); err != nil {
+		return err
+	}
+
+	var errs []error
+	for _, key := range stale {
+		if err := m.Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			errs = append(errs, err)
+		}
+	}
+
+	return errors.Join(errs...)
 }
 
 func runIter(it *link.Iter) error {

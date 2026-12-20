@@ -119,6 +119,31 @@ struct {
     __uint(pinning, OBI_PIN_INTERNAL);
 } conn_initiators SEC(".maps");
 
+// Which end of an open TCP connection initiated it, from its sockets, and
+// when the socket iterators last saw it established
+typedef struct seeded_initiator_t {
+    u64 seen_ns;
+    // INITIATOR_LOW or INITIATOR_HIGH
+    u8 initiator;
+    u8 _pad[7];
+} seeded_initiator;
+
+// Key: an open TCP connection's ends.
+// Value: its initiator, from the socket iterators.
+//
+// The iterators walk sockets in every network namespace, including those
+// whose packets never cross the agent's interfaces as they are, such as a
+// container's behind NAT, or loopback ones. Their close is never seen, so an
+// entry moves to conn_initiators only with a packet of its connection. User
+// space deletes the entries of connections a walk no longer finds open.
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, conn_initiator_key);
+    __type(value, seeded_initiator);
+    __uint(max_entries, k_max_conn_initiators);
+    __uint(pinning, OBI_PIN_INTERNAL);
+} seeded_initiators SEC(".maps");
+
 // Key: a UDP flow first seen before udp_first_packet_after_ns, which was
 // already running when the agent started.
 // Value: when the flow was last seen.
@@ -559,6 +584,21 @@ static __always_inline u8 lookup_conn_initiator(const flow_id *id, const conn_in
     return initiator->index;
 }
 
+// The initiator the socket iterators found for an open TCP connection, which
+// this packet shows crosses the agent's interfaces as it is. Its entry moves
+// to conn_initiators, where its FIN or RST will delete it.
+static __always_inline u8 seeded_conn_initiator(const conn_initiator_key *key) {
+    const seeded_initiator *seeded =
+        (const seeded_initiator *)bpf_map_lookup_elem(&seeded_initiators, key);
+    if (seeded == NULL) {
+        return INITIATOR_UNKNOWN;
+    }
+
+    const u8 initiator_index = seeded->initiator;
+    put_conn_initiator(key, initiator_index, IPPROTO_TCP, BPF_NOEXIST);
+    return initiator_index;
+}
+
 // returns INITIATOR_SRC or INITIATOR_DST, but might return INITIATOR_UNKNOWN
 // if the connection initiator couldn't be found. The user-space OBI pipeline
 // will handle this last case heuristically. server_ends comes from
@@ -587,7 +627,9 @@ static inline u8 get_connection_initiator(flow_id *id, u16 flags, const u8 serve
         put_conn_initiator(&initiator_key, initiator_index, id->transport_protocol, BPF_ANY);
     } else {
         initiator_index = lookup_conn_initiator(id, &initiator_key);
-        if (initiator_index == INITIATOR_UNKNOWN && tracks_udp_initiator(id)) {
+        if (initiator_index == INITIATOR_UNKNOWN && id->transport_protocol == IPPROTO_TCP) {
+            initiator_index = seeded_conn_initiator(&initiator_key);
+        } else if (initiator_index == INITIATOR_UNKNOWN && tracks_udp_initiator(id)) {
             initiator_index = udp_first_packet_initiator(&initiator_key, low_is_src);
             if (initiator_index != INITIATOR_UNKNOWN) {
                 put_conn_initiator(
@@ -624,8 +666,9 @@ static inline u8 get_connection_initiator(flow_id *id, u16 flags, const u8 serve
     return flow_initiator;
 }
 
-// Removes the conn_initiators entry of a TCP connection that a packet with
-// flags closes. Every packet must be checked, not only the first of its flow
+// Removes the conn_initiators and seeded_initiators entries of a TCP
+// connection that a packet with flags closes, so that its last packets don't
+// move it back. Every packet must be checked, not only the first of its flow
 // in an aggregation period, as a short connection closes in the period it
 // opened in.
 static __always_inline void forget_closed_conn_initiator(flow_id *id, const u16 flags) {
@@ -636,4 +679,5 @@ static __always_inline void forget_closed_conn_initiator(flow_id *id, const u16 
     conn_initiator_key initiator_key;
     fill_conn_initiator_key(id, &initiator_key);
     bpf_map_delete_elem(&conn_initiators, &initiator_key);
+    bpf_map_delete_elem(&seeded_initiators, &initiator_key);
 }

@@ -32,11 +32,18 @@ const (
 	// the file's layout needs a new version. Version 2 also discards the
 	// files of builds that kept closed connections, which would otherwise
 	// fill the map again on every restart. Version 3 adds whether each entry
-	// expires when idle.
-	initiatorsFileVersion uint32 = 3
+	// expires when idle. Version 4 keeps version 3's layout, but no longer
+	// holds the connections seeded from sockets whose packets the agent never
+	// sees, such as a container's behind NAT, which never close.
+	initiatorsFileVersion uint32 = 4
 
-	// initiatorsFileVersionWithoutExpiry is the previous version, which this
-	// one still restores
+	// initiatorsFileVersionUnseenTCP is the previous version, whose TCP
+	// entries may be a connection the agent never sees, which this one
+	// restores as expiring when idle
+	initiatorsFileVersionUnseenTCP uint32 = 3
+
+	// initiatorsFileVersionWithoutExpiry is version 2, which this one still
+	// restores
 	initiatorsFileVersionWithoutExpiry uint32 = 2
 
 	// initiatorsSaveInterval is how often a running agent saves the
@@ -202,8 +209,7 @@ func (s *initiatorStore) restore(m *ebpf.Map) error {
 	if err := binary.Read(rd, binary.LittleEndian, &header); err != nil {
 		return fmt.Errorf("reading the connection initiators file %s: %w", s.path, err)
 	}
-	if header.Magic != initiatorsFileMagic ||
-		(header.Version != initiatorsFileVersion && header.Version != initiatorsFileVersionWithoutExpiry) {
+	if header.Magic != initiatorsFileMagic || !restorableVersion(header.Version) {
 		return fmt.Errorf("the connection initiators file %s has an unknown format, version %d",
 			s.path, header.Version)
 	}
@@ -254,6 +260,15 @@ func (s *initiatorStore) restoreRecords(rd io.Reader, header *initiatorsFileHead
 	return restored, nil
 }
 
+func restorableVersion(version uint32) bool {
+	switch version {
+	case initiatorsFileVersion, initiatorsFileVersionUnseenTCP, initiatorsFileVersionWithoutExpiry:
+		return true
+	default:
+		return false
+	}
+}
+
 // readRecord reads an entry from a file of version, as an entry of this
 // version.
 func readRecord(rd io.Reader, version uint32) (initiatorRecord, error) {
@@ -265,6 +280,12 @@ func readRecord(rd io.Reader, version uint32) (initiatorRecord, error) {
 
 	var record initiatorRecord
 	err := binary.Read(rd, binary.LittleEndian, &record)
+	// A TCP entry of version 3 may be a connection whose packets the agent
+	// never sees, which would never leave: it expires unless a packet sees
+	// it, as a version 2 entry does
+	if version == initiatorsFileVersionUnseenTCP {
+		record.ExpiresWhenIdle = 1
+	}
 	return record, err
 }
 
