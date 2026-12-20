@@ -39,9 +39,14 @@ const (
 	bootIDPath = "/proc/sys/kernel/random/boot_id"
 )
 
-// initiatorHigh is the largest value of a conn_initiators entry,
-// INITIATOR_HIGH in flows_common.h
-const initiatorHigh uint8 = 2
+const (
+	// initiatorUnknown is INITIATOR_UNKNOWN in flows_common.h
+	initiatorUnknown uint8 = 0
+
+	// initiatorHigh is the largest value of a conn_initiators entry,
+	// INITIATOR_HIGH in flows_common.h
+	initiatorHigh uint8 = 2
+)
 
 var initiatorsFileMagic = [8]byte{'O', 'B', 'I', 'C', 'O', 'N', 'N', 'I'}
 
@@ -173,6 +178,12 @@ func restoreRecords(rd io.Reader, count uint32, m *ebpf.Map) (int, error) {
 		}
 		if record.Initiator > initiatorHigh {
 			return restored, fmt.Errorf("unknown initiator %d", record.Initiator)
+		}
+		// Older agents saved UDP flows first seen in their startup window as
+		// unknown, which would leave a later flow between the same ends
+		// unknown. Those still running are first seen again in this agent's.
+		if record.Initiator == initiatorUnknown {
+			continue
 		}
 
 		err := m.Update(record.key(), record.Initiator, ebpf.UpdateNoExist)

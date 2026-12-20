@@ -97,8 +97,7 @@ typedef struct conn_initiator_key_t {
 enum { k_max_conn_initiators = 1 << 16 };
 
 // Key: the flow identifier.
-// Value: the connection initiator index (INITIATOR_LOW, INITIATOR_HIGH), or
-// INITIATOR_UNKNOWN for a UDP flow first seen too early to tell.
+// Value: the connection initiator index (INITIATOR_LOW, INITIATOR_HIGH).
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __type(key, conn_initiator_key);
@@ -106,6 +105,22 @@ struct {
     __uint(max_entries, k_max_conn_initiators);
     __uint(pinning, OBI_PIN_INTERNAL);
 } conn_initiators SEC(".maps");
+
+// Key: a UDP flow first seen before udp_first_packet_after_ns, which was
+// already running when the agent started.
+// Value: when the flow was last seen.
+//
+// The flow's initiator stays unknown until it goes udp_flow_idle_ns without
+// packets. It is kept out of conn_initiators, whose entries are saved, so that
+// it can't outlive the flow and leave a later one unknown.
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, conn_initiator_key);
+    __type(value, u64);
+    // as many as conn_initiators held when it kept these flows too
+    __uint(max_entries, k_max_conn_initiators);
+    __uint(pinning, OBI_PIN_INTERNAL);
+} udp_startup_flows SEC(".maps");
 
 enum { k_max_udp_servers = 1 << 13 };
 
@@ -226,6 +241,11 @@ volatile const u8 port_guessing = PORT_GUESSING_NONE;
 // started. Zero leaves UDP flows without an initiator.
 volatile const u64 udp_first_packet_after_ns = 0;
 
+// How long a UDP flow first seen before udp_first_packet_after_ns must go
+// without packets to have ended, so that the next packet between its ends
+// opens a new flow
+volatile const u64 udp_flow_idle_ns = 0;
+
 // we can safely assume that the passed address is IPv6 as long as we encode IPv4
 // as IPv6 during the creation of the flow_id.
 static inline s32 compare_ipv6(flow_id *fid) {
@@ -314,11 +334,37 @@ static __always_inline u8 udp_server_initiator(const flow_id *id, const u8 serve
     }
 }
 
+// Whether the flow of key was already running when the agent started: it was
+// first seen before udp_first_packet_after_ns, and hasn't gone udp_flow_idle_ns
+// without packets since. The flow's lookups record when it was last seen. A
+// lookup comes with the flow's first packet after each of the agent's reads of
+// aggregated_flows, which come much more often than udp_flow_idle_ns.
+static __always_inline bool udp_running_since_startup(const conn_initiator_key *key) {
+    const u64 now = bpf_ktime_get_ns();
+    if (now < udp_first_packet_after_ns) {
+        bpf_map_update_elem(&udp_startup_flows, key, &now, BPF_ANY);
+        return true;
+    }
+
+    u64 *last_seen = (u64 *)bpf_map_lookup_elem(&udp_startup_flows, key);
+    if (last_seen == NULL) {
+        return false;
+    }
+    if (now - *last_seen < udp_flow_idle_ns) {
+        *last_seen = now;
+        return true;
+    }
+
+    bpf_map_delete_elem(&udp_startup_flows, key);
+    return false;
+}
+
 // UDP has no handshake, so the first packet's source initiated the flow, as
-// conntrack assumes. Flows first seen right after the agent started were
-// already running and stay INITIATOR_UNKNOWN.
-static __always_inline u8 udp_first_packet_initiator(const u8 low_is_src) {
-    if (bpf_ktime_get_ns() < udp_first_packet_after_ns) {
+// conntrack assumes. A flow that was already running when the agent started
+// stays INITIATOR_UNKNOWN.
+static __always_inline u8 udp_first_packet_initiator(const conn_initiator_key *key,
+                                                     const u8 low_is_src) {
+    if (udp_running_since_startup(key)) {
         return INITIATOR_UNKNOWN;
     }
     return low_is_src ? INITIATOR_LOW : INITIATOR_HIGH;
@@ -489,11 +535,10 @@ static inline u8 get_connection_initiator(flow_id *id, u16 flags, const u8 serve
         if (initiator != NULL) {
             initiator_index = *initiator;
         } else if (tracks_udp_initiator(id)) {
-            initiator_index = udp_first_packet_initiator(low_is_src);
-            // An unknown UDP initiator is stored too, so that a flow already
-            // running at startup isn't later taken for a new one
-            bpf_map_update_elem(&conn_initiators, &initiator_key, &initiator_index, BPF_NOEXIST);
+            initiator_index = udp_first_packet_initiator(&initiator_key, low_is_src);
             if (initiator_index != INITIATOR_UNKNOWN) {
+                bpf_map_update_elem(
+                    &conn_initiators, &initiator_key, &initiator_index, BPF_NOEXIST);
                 record_udp_open(id);
             }
         }

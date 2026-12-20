@@ -64,6 +64,14 @@ func TestRestoreSkipsAFileOfAnotherBoot(t *testing.T) {
 	assert.NoError(t, store.restore(nil))
 }
 
+func TestRestoreSkipsUnknownInitiators(t *testing.T) {
+	store := testInitiatorStore(t, testBootID)
+	require.NoError(t, store.write([]initiatorRecord{{Initiator: initiatorUnknown}}))
+
+	// an older agent's unknown initiator is left out, so the map is left alone
+	assert.NoError(t, store.restore(nil))
+}
+
 func TestRestoreRejectsAnUnknownVersion(t *testing.T) {
 	store := testInitiatorStore(t, testBootID)
 	require.NoError(t, store.write(nil))

@@ -57,7 +57,12 @@ func testRestartKeepsInitiators(t *testing.T, stop func(t *testing.T, fetcher *S
 	udpClient := netip.AddrPortFrom(testPeerAddr, 40011)
 	udpServer := netip.AddrPortFrom(testHostAddr, 40012)
 
+	// The previous agent has run long enough to take a UDP flow's initiator
+	// from its first packet. The next has just started, so it can't.
+	startupDelay := udpFirstPacketDelay
+	startUDPFirstPacketRuleNow(t)
 	previous := newStatefulSockFlowFetcher(t, stateDir)
+	setUDPFirstPacketDelay(t, startupDelay)
 
 	var ln net.Listener
 	inNetNS(t, peerNS, func() {
@@ -92,11 +97,9 @@ func testRestartKeepsInitiators(t *testing.T, stop func(t *testing.T, fetcher *S
 	})
 	t.Cleanup(func() { udpClientConn.Close() })
 
-	// The previous agent takes a UDP flow's initiator from its first packet
-	// only once it has run for a while, so the test records it as that would
 	exchangeUDP(t, udpClientConn, udpServerConn)
-	waitForFlow(t, previous, udpClient, udpServer)
-	recordInitiator(t, previous.objects.ConnInitiators, udpClient, udpServer)
+	require.Equal(t, uint8(InitiatorSrc), waitForFlow(t, previous, udpClient, udpServer).Initiator,
+		"the previous agent saw the first packet")
 
 	stop(t, previous)
 
@@ -124,6 +127,7 @@ func TestHandshakeReplacesAStaleInitiator(t *testing.T) {
 	client := netip.AddrPortFrom(testHostAddr, 40013)
 	server := netip.AddrPortFrom(testPeerAddr, 63346)
 
+	startUDPFirstPacketRuleNow(t)
 	fetcher := newTestSockFlowFetcher(t)
 
 	// a UDP flow between the same ends makes the entry, as entries have no
